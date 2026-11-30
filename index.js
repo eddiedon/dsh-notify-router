@@ -12,7 +12,7 @@
  * page is present at all.
  */
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -68,10 +68,24 @@ export function apply(ctx, config) {
   }
   /** Small ring of decisions, newest last, exposed through /state for the settings page. */
   const trail = []
+  /**
+   * A trail the Host writes itself. stdout capture survives every restart and
+   * every reload differently, so the plugin keeps its own record next to the
+   * state file and diagnosis never depends on how dsh was launched.
+   */
+  const logPath = join(dirname(statePath()), 'notify-router.log')
+  try {
+    mkdirSync(dirname(logPath), { recursive: true })
+    writeFileSync(logPath, '')
+  } catch {}
   const note = (type, detail = {}) => {
     trail.push({ at: new Date().toISOString(), type, ...detail })
     if (trail.length > 40) trail.shift()
-    console.error('[notify-router]', new Date().toISOString(), type, JSON.stringify(detail))
+    const line = `${new Date().toISOString()} ${type} ${JSON.stringify(detail)}`
+    console.error('[notify-router]', line)
+    try {
+      appendFileSync(logPath, `${line}\n`)
+    } catch {}
   }
   /**
    * Open page connections. Keyed per socket, not per device: two tabs of the
