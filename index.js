@@ -61,6 +61,8 @@ export function apply(ctx, config) {
 
   /** deviceId -> { focused, visible, lastFocusAt, lastSeenAt } */
   const devices = new Map()
+  /** deviceId -> the open EventSource controller: the page being open IS this stream. */
+  const live = new Map()
   const now = () => Date.now()
   /** Monotonic order of focus reports, so two reports in the same millisecond still rank. */
   let focusSequence = 0
@@ -120,7 +122,7 @@ export function apply(ctx, config) {
       if (event?.type !== 'turn/end') return
       if (elect().device !== null) return
       // One window for everything: a phone focused within it is being used.
-      const phoneAwake = [...devices.values()].some((entry) => entry.mobile
+      const phoneAwake = [...devices].some(([id, entry]) => entry.mobile && live.has(id)
         && entry.focused && now() - entry.lastFocusAt <= activeWindowMinutes * 60000)
       if (phoneAwake) return
       const sessionId = typeof session?.id === 'string' ? session.id : ''
@@ -163,6 +165,8 @@ export function apply(ctx, config) {
       // A phone cannot show page notifications, so it never holds the desk
       // seat; it is always the push target instead.
       if (entry.mobile) continue
+      // No open page means nobody can ring there, however recently it focused.
+      if (!live.has(id)) continue
       if (best === null
         || entry.lastFocusSeq > best.lastFocusSeq
         || (entry.lastFocusSeq === best.lastFocusSeq && entry.lastFocusAt > best.lastFocusAt)) {
@@ -239,6 +243,48 @@ export function apply(ctx, config) {
             rang: body.rang === true
           })
           return json({ ok: true })
+        }
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/notify-router/live',
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: (request) => {
+          const deviceId = new URL(request.url, 'http://localhost').searchParams.get('deviceId')
+          if (typeof deviceId !== 'string' || deviceId === '') return json({ ok: false, error: 'missing device' }, 400)
+          const mobile = new URL(request.url, 'http://localhost').searchParams.get('mobile') === '1'
+          const encoder = new TextEncoder()
+          let streamController
+          let closed = false
+          const finish = () => {
+            if (closed) return
+            closed = true
+            if (live.get(deviceId) === streamController) live.delete(deviceId)
+            note('live-close', { device: deviceId.slice(0, 8) })
+            try {
+              streamController?.close()
+            } catch {}
+          }
+          const stream = new ReadableStream({
+            start(controller) {
+              streamController = controller
+              live.set(deviceId, controller)
+              const previous = devices.get(deviceId)
+                ?? { focused: false, visible: false, lastFocusAt: 0, lastFocusSeq: 0, lastSeenAt: 0 }
+              devices.set(deviceId, { ...previous, mobile })
+              note('live-open', { device: deviceId.slice(0, 8), mobile })
+              controller.enqueue(encoder.encode(': live\n\n'))
+              request.signal?.addEventListener('abort', finish)
+            },
+            cancel: finish
+          })
+          return new Response(stream, {
+            headers: {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-accel-buffering': 'no'
+            }
+          })
         }
       }),
       ctx.connection.fetch.register({

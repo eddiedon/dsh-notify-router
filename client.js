@@ -149,15 +149,20 @@ window.__ModuleLoader__.load({
         window.addEventListener('blur', onBlur)
         document.addEventListener('visibilitychange', onVisibility)
       }
-      const heartbeat = setInterval(report, HEARTBEAT_MS)
       ctx.effect(() => () => {
+        try {
+          liveSource?.close()
+        } catch {}
         if (typeof window !== 'undefined') {
           window.removeEventListener('focus', onFocus)
           window.removeEventListener('blur', onBlur)
           document.removeEventListener('visibilitychange', onVisibility)
         }
-        clearInterval(heartbeat)
       }, 'notify-router: presence')
+      // The open stream is the liveness signal: closing the page closes it.
+      const liveSource = typeof EventSource === 'undefined'
+        ? null
+        : new EventSource(`/api/notify-router/live?deviceId=${encodeURIComponent(deviceId)}&mobile=${isMobileDevice ? '1' : '0'}`)
       report()
 
       const askGate = async () => {
