@@ -1,0 +1,140 @@
+# 开发日志与交接说明
+
+写给下一个接手的人：这个文件假设你对本插件一无所知，也不认识上一轮会话。照顺序读，能省掉我们踩过的所有坑。
+
+仓库：`https://github.com/eddiedon/dsh-notify-router`，默认分支 `master`。
+插件在 DSH 里的行名：`include:notify-router`，包名 `@local/dsh-notify-router`，通过 junction 链接进 `~/.dsh/profiles/web/node_modules/@local/`。
+
+---
+
+## 一、它解决什么问题
+
+DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网 iOS、外网 iOS、外网 Mac），每个打开页面的浏览器都是一个独立的“设备”。
+
+原始需求只有一句：**通知跟人走**。用的人在哪台设备上，就通知哪台；页面正被聚焦且正看着该会话时不要打扰；人离开了才推到手机。另外，**需要人动手的阻塞性事件（审批、等待回答）必须把人叫到**，开了自动审批的不需要。
+
+## 二、架构一句话
+
+每个打开的页面保持一条到宿主的 WebSocket，它同时是**在场信号**和**投递通道**：宿主每 4 秒 ping 一次，两次没有 pong 就 terminate，所以“这台还在不在”误差不超过 12 秒；需要提醒时，宿主直接沿这条连接把 `ring` 发下去。
+
+没有页面心跳、没有键鼠监听、不读取任何系统状态。
+
+## 三、文件职责
+
+| 文件 | 作用 |
+|---|---|
+| `index.js` | 宿主半：WebSocket 服务端、心跳、设备表、归属判定、会话事件监听、HTTP 路由、Web Push 发送调度 |
+| `client.js` | 浏览器半：连接与重连、焦点/可见性上报、收到 ring 后发声与弹通知、设置页“通知路由”面板 |
+| `push.js` | VAPID（RFC 8292）+ aes128gcm（RFC 8291），只用 `node:crypto`，无第三方依赖 |
+| `sw.js` | Service Worker：收推送 → `showNotification`；点击 → 聚焦或打开 `/?dshSession=<id>` |
+| `cordis.patch.yml` | 往 profile 里插一行插件，配置 `activeWindowMinutes` / `vapidSubject` / `remindAfterMs` |
+| `test-host.mjs` | 真实 HTTP + 真实 `ws` 客户端跑宿主全链路 |
+| `test-client.mjs` | 假 WebSocket / 假 DOM 跑浏览器半 |
+| `test-push.mjs` | 加密与 VAPID 自检 |
+
+## 四、协议
+
+**连接**：`GET /api/notify-router/ws?deviceId=<uuid>&mobile=0|1`，走 `ctx.webServer.registerUpgrade`，鉴权沿用连接层默认的 `required`（必须已登录），和 `/api` 同一套 cookie。
+
+**页面 → 宿主**
+
+- `{type:'focus', focused:boolean, visible:boolean}` — 连上时立刻发一次，之后在 focus/blur/visibilitychange 时发
+- `{type:'attention', kind:'question', key, sessionId, title, body}` — 页面上报了“等待回答”（审批不走这条，见下）
+
+**宿主 → 页面**
+
+- `{type:'ring', kind:'done'|'error'|'approval'|'question', title, body, sessionId, sentAt}`
+
+**HTTP 路由**（都在 `/api/notify-router/` 前缀下，除 `sw.js` 外都要登录）
+
+| 路由 | 方法 | 用途 |
+|---|---|---|
+| `state` | GET | 设置页读设备表、当前归属、最近 20 条判定 |
+| `decision` | POST | 页面回报“是否真的响了”以及音频/权限状态 |
+| `push-key` | GET | 取 VAPID 公钥 |
+| `subscribe` | POST | 保存推送订阅；**`mobile` 不是 true 直接 400** |
+| `config` | GET/POST | 读改活动窗口 |
+| `sw.js` | GET | 下发 Service Worker |
+
+## 五、状态落在哪
+
+- `~/.dsh/profiles/<profile>/notify-router.json`：VAPID 密钥、推送订阅数组（每条含 `endpoint`/`keys`/`mobile`/`createdAt`）、`activeWindowMinutes`
+- `~/.dsh/profiles/<profile>/notify-router.log`：**插件自己写的判定流水**，每次 apply 清空重写。排查只看这个文件，不要指望宿主 stdout——我们被它坑过：某次 stdout 突然不再写日志，导致完全失去观测
+
+## 六、最终判定规则（按顺序）
+
+1. 若手机页面处于前台（`visible`）→ 什么都不发。卡片/回复就在眼前。
+2. 否则比较“最近活动”：手机页面的可见时刻 vs 被选中桌面页面的最后聚焦时刻。手机更新 → 推手机。
+3. 否则若存在被选中的桌面页面 → 沿它的连接发 `ring`。
+4. 否则 → 推手机。
+
+“被选中的桌面页面”= 最近的焦点序列里，仍然聚焦、或失焦未超过 `activeWindowMinutes`（默认 15 分钟）的那台。手机页面永远不参加这个选举。
+
+**阻塞事件的例外**：`kind` 为 `approval`/`question` 时，页面即使正看着该会话也照样响（非阻塞的 `done`/`error` 才遵守“正在看就静默”）。理由：审批会卡住整个回合。**审批 45 秒仍未决会在页面上再叫一次**（`remindAfterMs`，测试里可调小）；这一次强制推送，绕过第 1 条。前提是审批有对应的 `approval/decided` 或超时清除。
+
+**事件来源**：审批来自会话事件 `approval/asked` / `approval/decided`，所以页面全关也能发现；等待回答没有对应的会话事件，只能由看到它的页面 `attention` 上报。
+
+**静默项**：子代理会话（`parentId` 或 `origin==='subagent'`）、`aborted` / `blocked` / `forked` 的回合、同一 `会话+轮次` 60 秒内重复、同一 `会话+approval` 5 秒内重复。
+
+## 七、踩过的坑（别重犯）
+
+**用 SSE 判活是死路。** 最初用 EventSource：33 次建连、0 次断开，因为服务端写成功只代表字节进了本机发送缓冲；对端消失只能靠 TCP 超时，而 Windows 默认 keepalive 两小时、Node 默认不开。保活写几个字节永远填不满缓冲。后来换成 WebSocket + ping/pong，12 秒内必断。
+
+**不要让页面在事件发生的那一刻再问宿主“该不该响”。** 早期实现每次提醒都发一次 `gate` 请求，外网抖一下就整条吞掉。现在宿主直接推 `ring`，页面只做一件本地判断（是否正看着）。
+
+**“页面聚焦”不等于“看得见卡片”。** 曾经因为这条误解，审批卡片没渲染出来、声音也被抑制，回合卡了七分钟。所以阻塞事件强制发声，并且 45 秒兜底再叫一次。
+
+**`document.hasFocus()` 会抖。** iOS 上卡片弹出抢焦点会造成 1-2 秒的失焦假象，我们因此误推过。手机是否在前台改用 `visibilityState === 'visible'`，桌面仍用焦点（桌面的“可见”几乎恒为 true，区分不了前后台）。
+
+**iPad 和 Mac 的 UA 一样**（默认“请求桌面网站”都是 `Macintosh`），分不出来，所以 iPad 被归为桌面。用户已不用 iPad，暂不处理；真要分，判据是 `Macintosh` 且 `navigator.maxTouchPoints > 1`。
+
+**推送只给手机。** 桌面页面自己能响，给它注册推送只会在手机订阅失效后变成“同一件事推两遍”。现在客户端按钮拦一层、宿主 `subscribe` 再拦一层（`mobile !== true` → 400），分发时也只认 `mobile === true`。
+
+**页面连接会卡在“正在连接”。** 一个既不 open 也不 close 的尝试会让重连循环停摆，现在有 10 秒超时强制放弃重试。
+
+## 八、被否决的方案（别重提）
+
+- **旁听 DSH 自己的 `/api/remote.mux`**：那是私有协议，可转发事件是写死的白名单，插件无法加逻辑流；旁听 `webserver/upgrade` 能判活，但绑死内部路径且 peer 身份不稳，放弃了。
+- **页面自决 + claim 回执**：用户觉得别扭，且手机端在锁屏时根本无法决策。
+- **应用层心跳 / 120 秒租约**：用户明确反对，认为用心跳判断人在不在“有点愚蠢”。
+- **Bark / 飞书等第三方中继**：点开落在第三方 App，不符合“直达会话”的要求。
+- **桌面统一走 Web Push**：页内通知在桌面结构性优于推送（零链路、即时），已实测否决。
+
+## 九、怎么开发
+
+```powershell
+cd C:\Users\eddie\Documents\GitHub\dsh-notify-router
+node --check index.js; node --check client.js
+node test-host.mjs; node test-client.mjs; node test-push.mjs
+```
+
+改完**宿主代码不需要重启 DSH**：用 `plugin_manager` 把 `include:notify-router` 先 `enabled:false` 再 `enabled:true`，触发 profile 重组，已链接包会被原地替换（DSH 默认启用 HMR）。`changed:true` 才真的重组，原本就是 true 时空转。
+
+改完**客户端代码只需刷新页面**（Ctrl+F5 / 手机上从后台划掉再开）。
+
+重组会让所有连接断开一次，页面会自己连回来（重连带退避，最长 30 秒）。
+
+判断是否真的生效：看 `notify-router.log` 有没有新内容、`plugin_manager list_plugins` 里 `include:notify-router` 的 `fiberPhase` 是不是 `active`。
+
+**注意沙箱**：仓库在工作区之外，`apply_patch` 与 `git` 都需要 `sandbox_permissions: danger-full-access`，会被要求批准；把改动攒成一批再动手。
+
+## 十、测试覆盖
+
+`test-host.mjs` 用真实 http 服务器 + 真实 `ws` 客户端，覆盖：两页面连上、焦点者被选中、ring 只到选中者、关页立刻出表、出错标签、中止静默、子代理静默、重复投递去重、手机不占席位、问题上报、审批（含重复与子代理）、手机在前台时静默、可见但瞬时失焦不算离开、刚离开的手机收到推送、订阅拦截、以及**冻结页面被心跳剔除**（用暂停读取模拟，约 12 秒）。
+
+`test-client.mjs` 覆盖：连接与 deviceId、连上即上报焦点、看着会话时静默、审批即使看着也响、失焦时通知+音频、音频被拦如实上报 `suspended`、断线重连。
+
+## 十一、已知限制
+
+- 手机开着 DSH 放桌上，会被当成“人在手机”，桌面因此不响。
+- 桌面窗口一直聚焦、人却离开（例如远程桌面挂着），与真人无法区分。
+- iOS 后台不保活，App 关掉后只剩推送一条路。
+- Windows 上 Edge 的通知是否弹横幅取决于系统勿扰/横幅设置，插件管不了。
+- 审批卡片不渲染的真实原因仍未查明（DSH 客户端侧），目前靠 45 秒兜底推送缓解。
+
+## 十二、待办
+
+1. 复现审批卡片不渲染时，抓 F12 Console 的报错，定位到 DSH 审批组件。
+2. 设置页把每条设备和订阅标出可读来源（UA 摘要），现在只有随机 deviceId。
+3. 若将来需要，给 iPad 加 `maxTouchPoints` 判据归入手机档。
+4. `package.json` 仍是 `private: true`，尚未发布 npm。

@@ -23,6 +23,7 @@ Then open Settings -> 通知路由 / Notification router.
 - `sw.js` — Service Worker: shows pushes and opens `/?dshSession=<id>` on tap.
 - `client.js` — browser half: the socket and its reconnect loop, focus reporting, the settings section.
 - `test-host.mjs` / `test-client.mjs` / `test-push.mjs` — harnesses; each prints PASS/FAIL and exits non-zero on failure.
+- `docs/DEVLOG.md` — development log and handover notes (Chinese). Read this before changing anything: it records the final rules, the rejected designs, and how to reload without restarting.
 
 ## How a reminder is decided
 
