@@ -2,19 +2,18 @@ window.__ModuleLoader__.load({
   id: '@local/dsh-notify-router',
   factory(require) {
     const React = require('react')
-    const PRESENCE = '/api/notify-router/presence'
-    const GATE = '/api/notify-router/gate'
+    const WS_PATH = '/api/notify-router/ws'
+    const DECISION = '/api/notify-router/decision'
+    const STATE = '/api/notify-router/state'
     const STORAGE_KEY = 'dsh-notify-router:device'
     const MUTE_KEY = 'dsh-notify-router:muted'
-    const HEARTBEAT_MS = 20000
 
     const inject = [
       'sessions',
       'uiSession',
       'uiSession.sessionStatus',
       'uiWorkspace',
-      'slots',
-      'uiConversation'
+      'slots'
     ]
 
     function readMuted() {
@@ -61,11 +60,26 @@ window.__ModuleLoader__.load({
       return bytes
     }
 
-    function chime() {
+    /**
+     * Play the reminder tone and report what actually happened. A suspended
+     * context is the normal outcome of autoplay policy, and it must not be
+     * logged as "rang".
+     */
+    async function chime() {
       try {
         const Audio = window.AudioContext || window.webkitAudioContext
-        if (Audio === undefined) return
+        if (Audio === undefined) return 'unsupported'
         const audio = new Audio()
+        if (audio.state === 'suspended') {
+          try {
+            await audio.resume()
+          } catch {}
+        }
+        if (audio.state !== 'running') {
+          const state = audio.state
+          try { void audio.close() } catch {}
+          return state
+        }
         const oscillator = audio.createOscillator()
         const gain = audio.createGain()
         oscillator.type = 'sine'
@@ -78,9 +92,12 @@ window.__ModuleLoader__.load({
         oscillator.start()
         oscillator.stop(audio.currentTime + 0.3)
         oscillator.onended = () => {
-          try { audio.close() } catch {}
+          try { void audio.close() } catch {}
         }
-      } catch {}
+        return 'running'
+      } catch {
+        return 'error'
+      }
     }
 
     function apply(ctx) {
@@ -89,18 +106,32 @@ window.__ModuleLoader__.load({
       /** Phones cannot show page notifications; they are only a push target. */
       const isMobileDevice = typeof navigator !== 'undefined' && /iPhone|iPad|iPod/i.test(navigator.userAgent)
 
-      /** The session currently shown in the main view, if any. */
-      const currentSessionId = () => {
-        try {
-          const snapshot = ctx.sessions.list.getSnapshot()
-          const list = snapshot?.byId !== undefined ? Object.values(snapshot.byId) : []
-          for (const summary of list) {
-            const info = ctx.sessions.retainInfo(summary.id)
-            if ((info?.getSnapshot?.().retainedBy?.mainView ?? 0) > 0) return summary.id
-          }
-        } catch {}
-        return null
+      let socket = null
+      let reconnectTimer = null
+      let reconnectDelay = 1000
+      let connecting = false
+      const statusListeners = new Set()
+      let status = '未连接'
+      const setStatus = (next) => {
+        status = next
+        for (const listener of [...statusListeners]) listener()
       }
+
+      const send = (payload) => {
+        try {
+          if (socket === null || socket.readyState !== 1) return false
+          socket.send(JSON.stringify(payload))
+          return true
+        } catch {
+          return false
+        }
+      }
+
+      const focusedNow = () => typeof document !== 'undefined' && document.hasFocus()
+      const visibleNow = () => typeof document !== 'undefined' && document.visibilityState === 'visible'
+
+      /** The socket itself carries presence; a message is the report. */
+      const sendFocus = () => send({ type: 'focus', focused: focusedNow(), visible: visibleNow() })
 
       /** Display title of one session, falling back to its id. */
       const titleOf = (sessionId) => {
@@ -113,99 +144,165 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** Unconditional test: sound plus system notification, ignoring election and focus. */
-      const forceNotify = (title = '通知测试', body = '看到这条说明浏览器通道正常。') => {
-        chime()
+      const isViewing = (sessionId) => {
         try {
-          if (typeof Notification === 'undefined') return
-          new Notification(title, { body, tag: 'notify-router:test' })
-        } catch {}
+          const info = ctx.sessions.retainInfo(sessionId)
+          const snapshot = info?.getSnapshot?.()
+          return (snapshot?.retainedBy?.mainView ?? 0) > 0
+        } catch {
+          return false
+        }
       }
 
-      // `beacon` survives the page being suspended right after the call, which
-      // is exactly what happens when an iOS web app is sent to the background.
-      const report = (beacon = false) => {
-        const focused = typeof document !== 'undefined' && document.hasFocus()
-        const visible = typeof document !== 'undefined' && document.visibilityState === 'visible'
-        const body = JSON.stringify({ deviceId, focused, visible, mobile: isMobileDevice })
-        if (beacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-          try {
-            navigator.sendBeacon(PRESENCE, new Blob([body], { type: 'application/json' }))
-            return
-          } catch {}
-        }
-        fetch(PRESENCE, {
+      const report = (payload, outcome) => {
+        fetch(DECISION, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body
+          body: JSON.stringify({
+            deviceId,
+            kind: typeof payload.kind === 'string' ? payload.kind : null,
+            sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : null,
+            ...outcome
+          })
         }).catch(() => {})
       }
 
-      const onFocus = () => report()
-      const onBlur = () => report(true)
-      const onVisibility = () => report(document.visibilityState === 'hidden')
+      /** Show a system notification when the window is not the one in front. */
+      const show = (title, body, sessionId) => {
+        try {
+          if (typeof Notification === 'undefined') return false
+          if (Notification.permission === 'default') {
+            void Notification.requestPermission()
+            return false
+          }
+          if (Notification.permission !== 'granted') return false
+          const notice = new Notification(title, { body, tag: `notify-router:${sessionId}` })
+          notice.onclick = () => {
+            try {
+              ctx.uiWorkspace.openSession(sessionId)
+              window.focus()
+            } catch {}
+          }
+          return true
+        } catch {
+          return false
+        }
+      }
+
+      /**
+       * A reminder chosen by the Host. The only local judgement left is the one
+       * the Host cannot make: whether this window is looking at that session.
+       */
+      const handleRing = async (payload) => {
+        const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : ''
+        if (sessionId !== '' && muted.has(sessionId)) {
+          report(payload, { rang: false, reason: 'muted' })
+          return
+        }
+        const focused = focusedNow()
+        if (focused && isViewing(sessionId)) {
+          report(payload, { rang: false, reason: 'looking' })
+          return
+        }
+        const audio = await chime()
+        const shown = focused ? false : show(payload.title ?? 'DSH', payload.body ?? '', sessionId)
+        report(payload, {
+          rang: audio === 'running' || shown,
+          reason: null,
+          audio,
+          permission: typeof Notification === 'undefined' ? 'unsupported' : Notification.permission
+        })
+      }
+
+      const open = () => {
+        if (connecting) return
+        connecting = true
+        reconnectTimer = null
+        let next
+        try {
+          const url = new URL(WS_PATH, window.location.href)
+          url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+          url.searchParams.set('deviceId', deviceId)
+          if (isMobileDevice) url.searchParams.set('mobile', '1')
+          next = new WebSocket(url.toString())
+        } catch {
+          connecting = false
+          schedule()
+          return
+        }
+        socket = next
+        next.addEventListener('open', () => {
+          connecting = false
+          reconnectDelay = 1000
+          setStatus('已连接')
+          sendFocus()
+        })
+        next.addEventListener('message', (event) => {
+          let message
+          try {
+            message = JSON.parse(event.data)
+          } catch {
+            return
+          }
+          if (message?.type === 'ring') void handleRing(message)
+        })
+        next.addEventListener('close', () => {
+          connecting = false
+          if (socket === next) socket = null
+          setStatus('重连中')
+          schedule()
+        })
+        next.addEventListener('error', () => {})
+      }
+
+      const schedule = () => {
+        if (reconnectTimer !== null) return
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          open()
+        }, reconnectDelay)
+        reconnectDelay = Math.min(30000, reconnectDelay * 2)
+      }
+
+      const onFocus = () => sendFocus()
+      const onBlur = () => sendFocus()
+      const onVisibility = () => sendFocus()
       if (typeof window !== 'undefined') {
         window.addEventListener('focus', onFocus)
         window.addEventListener('blur', onBlur)
         document.addEventListener('visibilitychange', onVisibility)
+        window.addEventListener('online', onFocus)
       }
+      open()
+
       ctx.effect(() => () => {
+        if (reconnectTimer !== null) clearTimeout(reconnectTimer)
         try {
-          liveSource?.close()
+          socket?.close()
         } catch {}
         if (typeof window !== 'undefined') {
           window.removeEventListener('focus', onFocus)
           window.removeEventListener('blur', onBlur)
           document.removeEventListener('visibilitychange', onVisibility)
+          window.removeEventListener('online', onFocus)
         }
-      }, 'notify-router: presence')
-      // The open stream is the liveness signal: closing the page closes it.
-      const liveSource = typeof EventSource === 'undefined'
-        ? null
-        : new EventSource(`/api/notify-router/live?deviceId=${encodeURIComponent(deviceId)}&mobile=${isMobileDevice ? '1' : '0'}`)
-      // Re-announce focus on every (re)connect: the Host forgets device state
-      // when it reloads, and a page that stays focused fires no new focus event.
-      if (liveSource !== null) liveSource.onopen = () => report()
-      report()
+      }, 'notify-router: socket')
 
-      const askGate = async () => {
-        try {
-          const response = await fetch(`${GATE}?deviceId=${encodeURIComponent(deviceId)}`)
-          if (!response.ok) return { active: false, reason: `http-${String(response.status)}` }
-          const body = await response.json()
-          console.info('[notify-router] gate', body)
-          return body ?? { active: false }
-        } catch {
-          return { active: false, reason: 'network' }
-        }
-      }
-
-      /** Nobody is at a desk: ask the Host to push this event to the phone. */
-      const requestFallback = (sessionId, title, body) => {
-        fetch('/api/notify-router/fallback', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ sessionId, title, body })
-        }).catch(() => {})
-      }
-
-      // Console handle for manual checks: __notifyRouter.gate() answers whether
-      // this page is the elected device right now.
+      // Console handle for manual checks: __notifyRouter.state() answers what
+      // the Host currently believes, __notifyRouter.test() rings locally.
       try {
         window.__notifyRouter = {
           deviceId,
-          gate: async () => {
-            const response = await fetch(`${GATE}?deviceId=${encodeURIComponent(deviceId)}`)
-            return response.ok ? await response.json() : { ok: false, status: response.status }
-          },
+          status: () => status,
           state: async () => {
-            const response = await fetch('/api/notify-router/state')
+            const response = await fetch(STATE)
             return response.ok ? await response.json() : { ok: false, status: response.status }
           },
-          test: () => forceNotify(),
-          report
+          test: async () => {
+            const audio = await chime()
+            return { audio, shown: show('通知测试', '看到这条说明浏览器通道正常。', '') }
+          }
         }
-        console.info('[notify-router] device', deviceId)
       } catch {}
 
       /**
@@ -247,18 +344,7 @@ window.__ModuleLoader__.load({
         return await response.json()
       }
 
-      // A tapped notification opens this page with the session id in the query.
-      try {
-        const url = new URL(window.location.href)
-        const session = url.searchParams.get('dsh-notify-session')
-        if (session !== null && session !== '') {
-          url.searchParams.delete('dsh-notify-session')
-          window.history.replaceState(null, '', url.toString())
-          ctx.uiWorkspace.openSession(session)
-        }
-      } catch {}
       if (typeof navigator !== 'undefined' && navigator.serviceWorker !== undefined) {
-        // Pick up a new worker without waiting for the browser's own update check.
         try {
           if (typeof navigator.serviceWorker.getRegistrations === 'function') {
             navigator.serviceWorker.getRegistrations()
@@ -273,145 +359,28 @@ window.__ModuleLoader__.load({
               .catch(() => {})
           }
         } catch {}
-        navigator.serviceWorker.addEventListener('message', (event) => {
-          const data = event.data
-          if (data?.type === 'dsh-notify-router:open' && typeof data.sessionId === 'string' && data.sessionId !== '') {
-            try {
-              ctx.uiWorkspace.openSession(data.sessionId)
-            } catch {}
-          }
-        })
       }
 
-      const notify = async (sessionId, title, body) => {
-        report()
-        if (muted.has(sessionId)) {
-          recordDecision({ deviceId, sessionId, kind: title, muted: true, rang: false })
-          return
-        }
-        const focused = document.hasFocus()
-        const viewing = isViewing(sessionId)
-        const verdict = await askGate()
-        const active = verdict?.active === true
-        const nobodyAtDesk = verdict?.reason === 'idle' || verdict?.reason === 'no-device'
-        recordDecision({ deviceId, sessionId, kind: title, focused, viewing, rang: active && !(focused && viewing) })
-        if (!active) return
-        if (focused && viewing) return
-        chime()
-        if (focused) return
-        try {
-          if (typeof Notification === 'undefined') return
-          if (Notification.permission === 'default') await Notification.requestPermission()
-          if (Notification.permission !== 'granted') return
-          const shown = new Notification(title, {
-            body,
-            tag: `notify-router:${sessionId}`
-          })
-          shown.onclick = () => {
-            try {
-              ctx.uiWorkspace.openSession(sessionId)
-              window.focus()
-            } catch {}
-          }
-        } catch {}
-      }
-
-      const isViewing = (sessionId) => {
-        try {
-          const info = ctx.sessions.retainInfo(sessionId)
-          const snapshot = info?.getSnapshot?.()
-          return (snapshot?.retainedBy?.mainView ?? 0) > 0
-        } catch {
-          return false
-        }
-      }
-
-      const recordDecision = (payload) => {
-        fetch('/api/notify-router/decision', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(payload)
-        }).catch(() => {})
-      }
-
-      let previousRunning = new Map()
-      const runs = new Map()
       /** Sessions spawned by another session stay silent. */
       const subagents = new Set()
-
-      /** Read the failure signals of one session, when a chat view is bound. */
-      const readDetail = (sessionId) => {
-        try {
-          const binding = ctx.sessions.binding(sessionId)
-          if (binding === undefined) return undefined
-          const conversation = ctx.uiConversation.binding(binding)
-          conversation.activate('chat')
-          const chat = conversation.target('chat').getSnapshot()
-          let maxTurnErrorSeq = 0
-          let finalText = ''
-          for (const node of chat.nodes.values()) {
-            if (node.kind === 'turn-error' && node.data.seq > maxTurnErrorSeq) {
-              maxTurnErrorSeq = node.data.seq
-            } else if (node.kind === 'assistant-step') {
-              const text = node.data.blocks
-                .filter((block) => block.kind === 'text')
-                .map((block) => block.text)
-                .join('')
-              if (text.length > 0) finalText = text
-            }
-          }
-          return {
-            maxTurnErrorSeq,
-            finalText,
-            lastAgentError: binding.session.getSnapshot().lastAgentError ?? null
-          }
-        } catch {
-          return undefined
-        }
-      }
-
-      const observe = (snapshot) => {
-        // The sessions list snapshot is `{ byId }`; older shapes may be an array
-        // or a bare dictionary, so accept those too.
+      const observeSubagents = (snapshot) => {
         const list = Array.isArray(snapshot)
           ? snapshot
           : (snapshot?.byId !== undefined ? Object.values(snapshot.byId) : Object.values(snapshot ?? {}))
-        const next = new Map()
         for (const summary of list) {
           if (summary === null || typeof summary !== 'object' || typeof summary.id !== 'string') continue
-          if (summary.parentId !== undefined && summary.parentId !== null) {
-            subagents.add(summary.id)
-            continue
-          }
-          const running = summary.running === true
-          next.set(summary.id, running)
-          const was = previousRunning.get(summary.id)
-          if (was === true && running === false) {
-            const baseline = runs.get(summary.id)
-            runs.delete(summary.id)
-            const detail = readDetail(summary.id)
-            const failed = detail !== undefined && baseline !== undefined
-              && (detail.maxTurnErrorSeq > baseline.maxTurnErrorSeq
-                || (detail.lastAgentError !== null && detail.lastAgentError !== baseline.lastAgentError))
-            const label = failed ? '出错' : '回复完成'
-            const sessionTitle = summary.title || summary.name || summary.id
-            const body = detail?.finalText ? truncate(detail.finalText, 180) : sessionTitle
-            void notify(summary.id, `${label} · ${sessionTitle}`, body)
-          } else if (was !== true && running) {
-            runs.set(summary.id, readDetail(summary.id) ?? { maxTurnErrorSeq: 0, lastAgentError: null })
-          }
+          if (summary.parentId !== undefined && summary.parentId !== null) subagents.add(summary.id)
         }
-        previousRunning = next
       }
+      observeSubagents(ctx.sessions.list.getSnapshot())
+      ctx.effect(() => ctx.sessions.list.subscribe(() => {
+        observeSubagents(ctx.sessions.list.getSnapshot())
+      }), 'notify-router: subagent index')
 
-      ctx.effect(() => {
-        observe(ctx.sessions.list.getSnapshot())
-        const unsubscribe = ctx.sessions.list.subscribe(() => {
-          observe(ctx.sessions.list.getSnapshot())
-        })
-        return unsubscribe
-      }, 'notify-router: session watch')
-
+      /**
+       * Approval and question requests: the page reads them, the Host decides
+       * who rings, because the Host is the one that knows where the person is.
+       */
       let previousPending = new Map()
       const readPending = () => {
         const out = new Map()
@@ -431,10 +400,17 @@ window.__ModuleLoader__.load({
           const status = [...ctx.uiSession.sessionStatus.getSnapshot()].find(([sid]) => sid === id)?.[1]
           const interaction = status?.pendingInteraction
           const approval = interaction?.kind === 'approval'
-          const body = approval
+          const detail = approval
             ? (interaction?.toolName ?? '等待审批')
             : (interaction?.questions?.[0]?.question ?? '等待回答')
-          void notify(id, `${approval ? '等待审批' : '等待回答'} · ${titleOf(id)}`, truncate(body, 180))
+          send({
+            type: 'attention',
+            kind: approval ? 'approval' : 'question',
+            key,
+            sessionId: id,
+            title: `${approval ? '等待审批' : '等待回答'} · ${titleOf(id)}`,
+            body: truncate(detail, 180)
+          })
         }
         previousPending = next
       }
@@ -445,16 +421,19 @@ window.__ModuleLoader__.load({
 
       /** Settings section: this device, the current election, and a test button. */
       function RouterSection() {
-        const [gate, setGate] = React.useState(null)
         const [state, setState] = React.useState(null)
+        const [channel, setChannel] = React.useState(status)
+        React.useEffect(() => {
+          const listener = () => setChannel(status)
+          statusListeners.add(listener)
+          return () => statusListeners.delete(listener)
+        }, [])
         const refresh = React.useCallback(async () => {
           try {
-            const gateResponse = await fetch(`${GATE}?deviceId=${encodeURIComponent(deviceId)}`)
-            setGate(gateResponse.ok ? await gateResponse.json() : { ok: false, status: gateResponse.status })
-            const stateResponse = await fetch('/api/notify-router/state')
-            setState(stateResponse.ok ? await stateResponse.json() : { ok: false, status: stateResponse.status })
+            const response = await fetch(STATE)
+            setState(response.ok ? await response.json() : { ok: false, status: response.status })
           } catch (error) {
-            setGate({ ok: false, error: String(error) })
+            setState({ ok: false, error: String(error) })
           }
         }, [])
         React.useEffect(() => {
@@ -465,11 +444,17 @@ window.__ModuleLoader__.load({
         const [draftWindow, setDraftWindow] = React.useState(null)
         const [mutedIds, setMutedIds] = React.useState(() => [...readMuted()])
         const muteCurrent = () => {
-          const id = currentSessionId()
-          if (id === null) return
-          muted.add(id)
-          writeMuted(muted)
-          setMutedIds([...muted])
+          const list = ctx.sessions.list.getSnapshot()
+          const byId = list?.byId ?? {}
+          for (const summary of Object.values(byId)) {
+            const info = ctx.sessions.retainInfo(summary.id)
+            if ((info?.getSnapshot?.().retainedBy?.mainView ?? 0) > 0) {
+              muted.add(summary.id)
+              writeMuted(muted)
+              setMutedIds([...muted])
+              return
+            }
+          }
         }
         const unmute = (id) => {
           muted.delete(id)
@@ -541,19 +526,23 @@ window.__ModuleLoader__.load({
           const at = new Date(iso)
           return Number.isNaN(at.getTime()) ? String(iso) : at.toLocaleTimeString()
         }
+        const verdictText = state?.election === undefined || state.election === null
+          ? '读取中…'
+          : (state.election.device === null ? `没有设备在场（${state.election.reason ?? '未知'}）` : `交给 ${String(state.election.device).slice(0, 8)}…（${state.election.reason ?? '未知'}）`)
         return React.createElement('div', { style: { display: 'grid', gap: '12px', padding: '16px' } },
-          React.createElement('div', { style: { opacity: 0.8 } }, '只有最近聚焦过 DSH 页面的那台设备会响；超过活动窗口没有任何聚焦事件后，所有设备静音。'),
+          React.createElement('div', { style: { opacity: 0.8 } }, '宿主每五秒 ping 一次这条连接，连续两次没有回应就判定设备已离开；在场的那台会直接收到提醒，不在场时改推手机。'),
           row('本机设备', deviceId),
-          row('当前选举', gate === null ? '读取中…' : (gate.active === true ? '就是这台' : `不是（${gate.reason ?? '未知'}）`)),
+          row('通道', channel),
+          row('当前选举', verdictText),
           row('活动窗口', state?.activeWindowMinutes === undefined ? '—' : `${String(state.activeWindowMinutes)} 分钟`),
           devices.length === 0 ? null : React.createElement('div', { style: { display: 'grid', gap: '4px' } },
-            React.createElement('div', { style: { opacity: 0.7 } }, '宿主记录到的设备：'),
-            ...devices.map((device) => React.createElement('code', { key: device.id, style: { wordBreak: 'break-all' } },
-              `${device.id.slice(0, 8)}… 聚焦=${device.focused ? '是' : '否'} 静默=${device.idleMs === null ? '从未聚焦' : `${String(Math.round(device.idleMs / 1000))} 秒`}`))),
+            React.createElement('div', { style: { opacity: 0.7 } }, '已连接的页面：'),
+            ...devices.map((device, index) => React.createElement('code', { key: `${device.id}-${String(index)}`, style: { wordBreak: 'break-all' } },
+              `${device.id.slice(0, 8)}… ${device.mobile ? '手机' : '桌面'} 聚焦=${device.focused ? '是' : '否'} 静默=${device.idleMs === null ? '从未聚焦' : `${String(Math.round(device.idleMs / 1000))} 秒`}`))),
           trail.length === 0 ? null : React.createElement('div', { style: { display: 'grid', gap: '4px' } },
             React.createElement('div', { style: { opacity: 0.7 } }, '最近的判定：'),
             ...trail.map((entry, index) => React.createElement('code', { key: `${entry.at}-${String(index)}`, style: { wordBreak: 'break-all' } },
-              `${clock(entry.at)} ${entry.type === 'notify' ? `${entry.kind ?? '事件'} ${entry.rang ? '响' : '静默'}` : `gate ${entry.active ? '通过' : (entry.reason ?? '拒绝')}`}`))),
+              `${clock(entry.at)} ${entry.type}${entry.kind === undefined ? '' : ` ${String(entry.kind)}`}${entry.reason === undefined ? '' : ` (${String(entry.reason)})`}${entry.rang === undefined ? '' : (entry.rang ? ' 响' : ' 未响')}${entry.audio === undefined || entry.audio === null ? '' : ` 音频=${String(entry.audio)}`}`))),
           React.createElement('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
             React.createElement('button', { type: 'button', onClick: () => void enablePushNow() }, '启用手机推送'),
             React.createElement('span', { style: { opacity: 0.7 } },
@@ -578,7 +567,7 @@ window.__ModuleLoader__.load({
             }),
             React.createElement('button', { type: 'button', disabled: draftWindow === null, onClick: () => void saveWindow() }, '保存')),
           React.createElement('div', { style: { display: 'flex', gap: '8px' } },
-            React.createElement('button', { type: 'button', onClick: () => forceNotify() }, '测试通知'),
+            React.createElement('button', { type: 'button', onClick: () => void window.__notifyRouter?.test() }, '测试通知'),
             React.createElement('button', { type: 'button', onClick: () => void refresh() }, '刷新状态')))
       }
 

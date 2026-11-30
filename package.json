@@ -20,6 +20,9 @@
     "docs",
     "icon.svg"
   ],
+  "dependencies": {
+    "ws": "^8.23.1"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

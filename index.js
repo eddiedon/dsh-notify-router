@@ -1,26 +1,37 @@
 /**
  * dsh-notify-router — Host half.
  *
- * Tracks which browser device most recently had the Harness page focused and
- * answers "may I notify?" for each page. Pages are the only notifiers, so this
- * election decides which single device rings; a device that stays idle longer
- * than the active window is no longer elected, so nobody rings.
+ * One long-lived WebSocket per open page is both the presence signal and the
+ * delivery channel. The Host pings every few seconds and terminates a socket
+ * that misses two pongs, so a page that is gone is known to be gone within
+ * about fifteen seconds; a page that is still there receives its reminder on
+ * the same socket, with no extra request at the moment of the event.
+ *
+ * The Host is the only decider: it picks the page that most recently held
+ * focus, sends it a `ring` message, and pushes the phone only when no desktop
+ * page is present at all.
  */
+import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { WebSocket, WebSocketServer } from 'ws'
 import { createVapidKeys, sendPush } from './push.js'
 
+const WS_PATH = '/api/notify-router/ws'
+
 const ROUTES = {
-  presence: '/api/notify-router/presence',
-  gate: '/api/notify-router/gate',
   state: '/api/notify-router/state',
   decision: '/api/notify-router/decision',
   pushKey: '/api/notify-router/push-key',
   subscribe: '/api/notify-router/subscribe',
-  fallback: '/api/notify-router/fallback',
-  worker: '/api/notify-router/sw.js'
+  worker: '/api/notify-router/sw.js',
+  config: '/api/notify-router/config'
 }
+
+/** Ping cadence and how many unanswered pings end a socket. */
+const HEARTBEAT_MS = 4000
+const MISSED_LIMIT = 2
 
 /** Profile-owned state file: VAPID keys plus the registered push subscriptions. */
 function statePath() {
@@ -29,7 +40,7 @@ function statePath() {
   return join(home, 'profiles', profile, 'notify-router.json')
 }
 
-export const inject = ['connection']
+export const inject = ['connection', 'webServer']
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -47,22 +58,28 @@ function clampMinutes(value, fallback) {
   return Math.min(240, Math.max(1, Math.round(minutes)))
 }
 
+function shortId(value) {
+  return typeof value === 'string' ? value.slice(0, 8) : null
+}
+
 export function apply(ctx, config) {
   const options = {
     activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 15)
   }
   /** Small ring of decisions, newest last, exposed through /state for the settings page. */
   const trail = []
-  const note = (type, detail) => {
+  const note = (type, detail = {}) => {
     trail.push({ at: new Date().toISOString(), type, ...detail })
     if (trail.length > 40) trail.shift()
     console.error('[notify-router]', new Date().toISOString(), type, JSON.stringify(detail))
   }
 
-  /** deviceId -> { focused, visible, lastFocusAt, lastSeenAt } */
-  const devices = new Map()
-  /** deviceId -> the open EventSource controller: the page being open IS this stream. */
-  const live = new Map()
+  /**
+   * Open page connections. Keyed per socket, not per device: two tabs of the
+   * same browser share a device id but are two candidates, and only the one
+   * that holds focus should ring.
+   */
+  const pages = new Map()
   const now = () => Date.now()
   /** Monotonic order of focus reports, so two reports in the same millisecond still rank. */
   let focusSequence = 0
@@ -90,7 +107,7 @@ export function apply(ctx, config) {
   /** The active window: a saved override wins over the patch-layer default. */
   let activeWindowMinutes = clampMinutes(store.activeWindowMinutes ?? options.activeWindowMinutes, 15)
 
-  /** Push one payload to every registered device, dropping dead subscriptions. */
+  /** Push one payload to every registered phone, dropping dead subscriptions. */
   const pushAll = async (payload) => {
     const statuses = []
     const mobile = store.subscriptions.filter((entry) => entry.mobile === true)
@@ -111,13 +128,80 @@ export function apply(ctx, config) {
     return statuses
   }
 
+  /** The page that should ring: most recent focus among the ones still reachable. */
+  function elect() {
+    const at = now()
+    const windowMs = activeWindowMinutes * 60000
+    let bestId = null
+    let best = null
+    for (const [id, page] of pages) {
+      // A phone cannot show page notifications, so it never holds the desk
+      // seat; it is only the push target.
+      if (page.mobile) continue
+      // A page that still holds focus counts as "at the desk" without decay;
+      // the window only applies once focus has moved elsewhere.
+      if (!page.focused && at - page.lastFocusAt > windowMs) continue
+      if (best === null || page.lastFocusSeq > best.lastFocusSeq) {
+        bestId = id
+        best = page
+      }
+    }
+    if (best === null) {
+      return { device: null, reason: pages.size === 0 ? 'no-device' : 'idle' }
+    }
+    return {
+      device: bestId,
+      reason: best.focused ? 'focused' : 'recent',
+      focused: best.focused,
+      idleMs: at - best.lastFocusAt
+    }
+  }
+
+  /** True while a phone page is itself in the foreground, so a push would be noise. */
+  function phoneAwake() {
+    const at = now()
+    const windowMs = activeWindowMinutes * 60000
+    for (const page of pages.values()) {
+      if (!page.mobile) continue
+      if (page.focused && at - page.lastFocusAt <= windowMs) return true
+    }
+    return false
+  }
+
   /**
-   * Host-side fallback: when a turn ends and no browser device is active, push
-   * directly. Pages only report on events they see, so this keeps the phone
-   * reachable even when every page is closed.
+   * Single decision point: ring the elected page over its socket, otherwise
+   * push the phone. Returns how the event was delivered, for the log.
    */
+  function deliver(payload) {
+    const verdict = elect()
+    if (verdict.device !== null) {
+      const page = pages.get(verdict.device)
+      if (page !== undefined && page.socket.readyState === WebSocket.OPEN) {
+        try {
+          page.socket.send(JSON.stringify({ type: 'ring', ...payload, sentAt: now() }))
+          note('ring', {
+            device: shortId(page.deviceId),
+            kind: payload.kind,
+            session: shortId(payload.sessionId),
+            reason: verdict.reason
+          })
+          return 'socket'
+        } catch (error) {
+          note('ring-error', { message: String(error) })
+        }
+      }
+    }
+    if (phoneAwake()) {
+      note('skip', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'phone-awake' })
+      return 'skip'
+    }
+    note('push-start', { kind: payload.kind, session: shortId(payload.sessionId), reason: verdict.reason })
+    void pushAll({ title: payload.title, body: payload.body, sessionId: payload.sessionId })
+    return 'push'
+  }
+
   const pushed = new Map()
-  /** sessionId -> the text of its latest assistant message, for the push body. */
+  /** sessionId -> the text of its latest assistant message, for the reminder body. */
   const lastText = new Map()
   const assistantTextOf = (data) => {
     if (data === null || data === undefined) return ''
@@ -129,160 +213,156 @@ export function apply(ctx, config) {
       .map((block) => block.text)
       .join('')
   }
+  /** One reminder per event within a minute, however many pages reported it. */
+  const dedupe = (key) => {
+    const at = now()
+    const previous = pushed.get(key)
+    if (previous !== undefined && at - previous < 60000) return true
+    pushed.set(key, at)
+    if (pushed.size > 64) pushed.delete(pushed.keys().next().value)
+    return false
+  }
+
   ctx.on('session/event', (session, event) => {
     try {
-      const eventSession = typeof session?.id === 'string' ? session.id : ''
+      const sessionId = typeof session?.id === 'string' ? session.id : ''
       if (event?.type === 'turn/start') {
-        lastText.delete(eventSession)
+        lastText.delete(sessionId)
         return
       }
       if (event?.type === 'assistant/message') {
         const text = assistantTextOf(event.data)
-        if (text !== '') lastText.set(eventSession, text)
-        return
-      }
-      // Approval and question requests travel as session events too; mirror the
-      // page's two attention kinds so the phone sees the same four events.
-      if (event?.type === 'approval/requested' || event?.type === 'user-question/requested'
-        || event?.type === 'question/requested') {
-        if (session?.parentId !== undefined && session?.parentId !== null) return
-        if (elect().device !== null) return
-        const windowMs = activeWindowMinutes * 60000
-        const phoneWatching = [...devices].some(([id, entry]) => entry.mobile && live.has(id)
-          && entry.focused && now() - entry.lastFocusAt <= windowMs)
-        if (phoneWatching) return
-        const approval = event.type === 'approval/requested'
-        const data = event.data ?? {}
-        const detail = approval
-          ? (data.toolName ?? data.tool ?? '')
-          : (data.questions?.[0]?.question ?? data.question ?? '')
-        const key = `${eventSession}:${event.type}:${String(data.key ?? '')}`
-        const at = now()
-        const previous = pushed.get(key)
-        if (previous !== undefined && at - previous < 60000) return
-        pushed.set(key, at)
-        if (pushed.size > 64) pushed.delete(pushed.keys().next().value)
-        const title = typeof session?.title === 'string' && session.title !== '' ? session.title : eventSession
-        note('host-push', { session: eventSession.slice(0, 8), kind: approval ? 'approval' : 'question' })
-        void pushAll({
-          title: `${approval ? '等待审批' : '等待回答'} · ${title}`,
-          body: String(detail).replace(/\s+/g, ' ').trim().slice(0, 180),
-          sessionId: eventSession
-        })
+        if (text !== '') lastText.set(sessionId, text)
         return
       }
       if (event?.type !== 'turn/end') return
       // Subagent sessions are steps inside their parent turn; stay quiet.
       if (session?.parentId !== undefined && session?.parentId !== null) return
       if (session?.origin === 'subagent') return
-      if (elect().device !== null) return
-      // One window for everything: a phone focused within it is being used.
-      const phoneAwake = [...devices].some(([id, entry]) => entry.mobile && live.has(id)
-        && entry.focused && now() - entry.lastFocusAt <= activeWindowMinutes * 60000)
-      if (phoneAwake) return
-      const sessionId = eventSession
-      const key = `${sessionId}:${String(event.data?.turn ?? '')}`
-      const at = now()
-      const previous = pushed.get(key)
-      if (previous !== undefined && at - previous < 60000) return
-      pushed.set(key, at)
-      if (pushed.size > 64) pushed.delete(pushed.keys().next().value)
+      const reason = event.data?.reason?.kind ?? 'completed'
+      // Deliberate cancellations and closed-out turns are not news.
+      if (reason === 'aborted' || reason === 'blocked' || reason === 'forked') return
+      const turn = String(event.data?.turn ?? '')
+      if (dedupe(`${sessionId}:${turn}`)) return
       const title = typeof session?.title === 'string' && session.title !== '' ? session.title : sessionId
-      note('host-push', { session: sessionId.slice(0, 8) })
       const text = lastText.get(sessionId) ?? ''
       lastText.delete(sessionId)
       const body = text.replace(/\s+/g, ' ').trim()
-      void pushAll({ title: `回复完成 · ${title}`, body: body.length > 180 ? `${body.slice(0, 179)}…` : body, sessionId })
+      const failed = reason === 'error'
+      deliver({
+        kind: failed ? 'error' : 'done',
+        title: `${failed ? '出错' : '回复完成'} · ${title}`,
+        body: body.length > 180 ? `${body.slice(0, 179)}…` : body,
+        sessionId
+      })
     } catch (error) {
-      note('host-push-error', { message: String(error) })
+      note('host-error', { message: String(error) })
     }
-  }, 'notify-router: host-side push fallback')
+  }, 'notify-router: session events')
 
-  function record(deviceId, payload) {
-    const at = now()
-    const previous = devices.get(deviceId)
-    const focused = payload.focused === true
-    const entry = {
-      focused,
-      visible: payload.visible === true,
-      mobile: payload.mobile === true,
-      lastFocusAt: focused ? at : (previous?.lastFocusAt ?? 0),
-      lastFocusSeq: focused ? ++focusSequence : (previous?.lastFocusSeq ?? 0),
-      lastSeenAt: at
-    }
-    devices.set(deviceId, entry)
-    return entry
+  /**
+   * Approval and question requests are raised by the page that sees them, then
+   * decided here: the page knows what is being asked, the Host knows who is at
+   * the desk.
+   */
+  const onAttention = (page, message) => {
+    const sessionId = typeof message.sessionId === 'string' ? message.sessionId : ''
+    if (sessionId === '') return
+    const kind = message.kind === 'approval' ? 'approval' : 'question'
+    const key = `${sessionId}:${kind}:${String(message.key ?? '')}`
+    if (dedupe(key)) return
+    deliver({
+      kind,
+      title: typeof message.title === 'string' && message.title !== '' ? message.title : 'DSH',
+      body: typeof message.body === 'string' ? message.body.slice(0, 180) : '',
+      sessionId
+    })
+    note('attention', { device: shortId(page.deviceId), kind, session: shortId(sessionId) })
   }
 
-  function elect() {
-    const at = now()
-    const windowMs = activeWindowMinutes * 60000
-    let bestId = null
-    let best = null
-    for (const [id, entry] of devices) {
-      // A phone cannot show page notifications, so it never holds the desk
-      // seat; it is always the push target instead.
-      if (entry.mobile) continue
-      // No open page means nobody can ring there, however recently it focused.
-      if (!live.has(id)) continue
-      // A live page that still holds focus counts as "at the desk" without any
-      // decay; the window only applies once focus has moved elsewhere.
-      if (!entry.focused && at - entry.lastFocusAt > windowMs) continue
-      if (best === null
-        || entry.lastFocusSeq > best.lastFocusSeq
-        || (entry.lastFocusSeq === best.lastFocusSeq && entry.lastFocusAt > best.lastFocusAt)) {
-        bestId = id
-        best = entry
+  /** One open page: its socket, its focus facts, and its place in the election. */
+  const attach = (socket, deviceId, mobile) => {
+    const id = randomUUID()
+    const page = {
+      id,
+      deviceId,
+      mobile,
+      socket,
+      focused: false,
+      visible: false,
+      lastFocusAt: 0,
+      lastFocusSeq: 0,
+      lastSeenAt: now(),
+      alive: true,
+      missed: 0
+    }
+    pages.set(id, page)
+    note('ws-open', { device: shortId(deviceId), mobile, open: pages.size })
+    socket.on('message', (raw) => {
+      page.alive = true
+      page.lastSeenAt = now()
+      let message
+      try {
+        message = JSON.parse(String(raw))
+      } catch {
+        return
       }
-    }
-    if (best === null) return { device: null, reason: devices.size === 0 ? 'no-device' : 'idle' }
-    const idleMs = at - best.lastFocusAt
-    if (idleMs > windowMs) return { device: null, reason: 'idle', idleMs }
-    return {
-      device: bestId,
-      reason: best.focused ? 'focused' : 'recent',
-      focused: best.focused,
-      idleMs
-    }
+      if (message?.type === 'focus') {
+        const focused = message.focused === true
+        if (focused && !page.focused) page.lastFocusSeq = ++focusSequence
+        page.focused = focused
+        page.visible = message.visible === true
+        if (focused) page.lastFocusAt = now()
+      } else if (message?.type === 'attention') {
+        onAttention(page, message)
+      }
+    })
+    socket.on('pong', () => {
+      page.alive = true
+      page.missed = 0
+    })
+    socket.on('close', () => {
+      pages.delete(id)
+      note('ws-close', { device: shortId(deviceId), mobile, open: pages.size })
+    })
+    socket.on('error', (error) => {
+      note('ws-error', { device: shortId(deviceId), message: String(error) })
+    })
+    return page
   }
+
+  const wss = new WebSocketServer({ noServer: true })
+  const heartbeat = setInterval(() => {
+    for (const page of pages.values()) {
+      if (page.socket.readyState !== WebSocket.OPEN) continue
+      if (page.missed >= MISSED_LIMIT) {
+        page.socket.terminate()
+        continue
+      }
+      page.missed = page.alive ? 1 : page.missed + 1
+      page.alive = false
+      try {
+        page.socket.ping()
+      } catch {}
+    }
+  }, HEARTBEAT_MS)
+  heartbeat.unref?.()
 
   ctx.effect(() => {
     const disposers = [
-      ctx.connection.fetch.register({
-        path: ROUTES.presence,
-        methods: ['POST'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          const body = await request.json().catch(() => null)
-          if (body === null || typeof body.deviceId !== 'string' || body.deviceId.length === 0) {
-            return json({ ok: false, error: 'invalid presence' }, 400)
-          }
-          const entry = record(body.deviceId, body)
-          return json({ ok: true, device: body.deviceId, lastFocusAt: entry.lastFocusAt })
-        }
-      }),
-      ctx.connection.fetch.register({
-        path: ROUTES.gate,
-        methods: ['GET'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          const deviceId = new URL(request.url, 'http://localhost').searchParams.get('deviceId')
-          const election = elect()
-          if (election.device === null) {
-            note('gate', { device: deviceId?.slice(0, 8) ?? null, active: false, reason: election.reason })
-            return json({ ok: true, active: false, reason: election.reason })
-          }
-          if (deviceId !== null && election.device !== deviceId) {
-            note('gate', { device: deviceId.slice(0, 8), active: false, reason: 'other-device', elected: election.device.slice(0, 8) })
-            return json({ ok: true, active: false, reason: 'other-device', device: election.device })
-          }
-          note('gate', { device: deviceId?.slice(0, 8) ?? null, active: true, reason: election.reason })
-          return json({
-            ok: true,
-            active: true,
-            reason: election.reason,
-            device: election.device,
-            idleMs: election.idleMs
+      ctx.webServer.registerUpgrade({
+        path: WS_PATH,
+        handler: (request, socket, head) => {
+          wss.handleUpgrade(request, socket, head, (upgraded) => {
+            const url = new URL(request.url ?? WS_PATH, 'http://localhost')
+            const deviceId = url.searchParams.get('deviceId') ?? ''
+            if (deviceId === '') {
+              try {
+                upgraded.close(1008, 'missing device')
+              } catch {}
+              return
+            }
+            attach(upgraded, deviceId, url.searchParams.get('mobile') === '1')
           })
         }
       }),
@@ -296,67 +376,15 @@ export function apply(ctx, config) {
             return json({ ok: false, error: 'invalid decision' }, 400)
           }
           note('notify', {
-            device: body.deviceId.slice(0, 8),
+            device: shortId(body.deviceId),
             kind: typeof body.kind === 'string' ? body.kind : null,
-            session: typeof body.sessionId === 'string' ? body.sessionId.slice(0, 8) : null,
-            focused: body.focused === true,
-            viewing: body.viewing === true,
-            rang: body.rang === true
+            session: typeof body.sessionId === 'string' ? shortId(body.sessionId) : null,
+            rang: body.rang === true,
+            reason: typeof body.reason === 'string' ? body.reason : null,
+            audio: typeof body.audio === 'string' ? body.audio : null,
+            permission: typeof body.permission === 'string' ? body.permission : null
           })
           return json({ ok: true })
-        }
-      }),
-      ctx.connection.fetch.register({
-        path: '/api/notify-router/live',
-        methods: ['GET'],
-        requestBody: 'buffered',
-        fetch: (request) => {
-          const deviceId = new URL(request.url, 'http://localhost').searchParams.get('deviceId')
-          if (typeof deviceId !== 'string' || deviceId === '') return json({ ok: false, error: 'missing device' }, 400)
-          const mobile = new URL(request.url, 'http://localhost').searchParams.get('mobile') === '1'
-          const encoder = new TextEncoder()
-          let streamController
-          let keepAlive
-          let closed = false
-          const finish = () => {
-            if (closed) return
-            closed = true
-            clearInterval(keepAlive)
-            if (live.get(deviceId) === streamController) live.delete(deviceId)
-            note('live-close', { device: deviceId.slice(0, 8) })
-            try {
-              streamController?.close()
-            } catch {}
-          }
-          const stream = new ReadableStream({
-            start(controller) {
-              streamController = controller
-              live.set(deviceId, controller)
-              const previous = devices.get(deviceId)
-                ?? { focused: false, visible: false, lastFocusAt: 0, lastFocusSeq: 0, lastSeenAt: 0 }
-              devices.set(deviceId, { ...previous, mobile })
-              note('live-open', { device: deviceId.slice(0, 8), mobile })
-              controller.enqueue(encoder.encode(': live\n\n'))
-              // Writing is also the only reliable way to notice a dead socket:
-              // if the tab is gone, this enqueue throws and the device is dropped.
-              keepAlive = setInterval(() => {
-                try {
-                  controller.enqueue(encoder.encode(': keep\n\n'))
-                } catch {
-                  finish()
-                }
-              }, 15000)
-              request.signal?.addEventListener('abort', finish)
-            },
-            cancel: finish
-          })
-          return new Response(stream, {
-            headers: {
-              'content-type': 'text/event-stream; charset=utf-8',
-              'cache-control': 'no-store',
-              'x-accel-buffering': 'no'
-            }
-          })
         }
       }),
       ctx.connection.fetch.register({
@@ -366,7 +394,7 @@ export function apply(ctx, config) {
         fetch: () => json({ ok: true, key: store.vapid.publicKey })
       }),
       ctx.connection.fetch.register({
-        path: '/api/notify-router/config',
+        path: ROUTES.config,
         methods: ['GET', 'POST'],
         requestBody: 'buffered',
         fetch: async (request) => {
@@ -424,23 +452,6 @@ export function apply(ctx, config) {
         }
       }),
       ctx.connection.fetch.register({
-        path: ROUTES.fallback,
-        methods: ['POST'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          const body = await request.json().catch(() => null)
-          if (body === null) return json({ ok: false, error: 'invalid fallback' }, 400)
-          const election = elect()
-          if (election.device !== null) return json({ ok: true, skipped: 'device-active' })
-          const statuses = await pushAll({
-            title: typeof body.title === 'string' ? body.title : 'DSH',
-            body: typeof body.body === 'string' ? body.body : '',
-            sessionId: typeof body.sessionId === 'string' ? body.sessionId : ''
-          })
-          return json({ ok: true, statuses })
-        }
-      }),
-      ctx.connection.fetch.register({
         path: ROUTES.state,
         methods: ['GET'],
         requestBody: 'buffered',
@@ -452,12 +463,13 @@ export function apply(ctx, config) {
             election: elect(),
             subscriptions: store.subscriptions.length,
             trail: trail.slice(-20),
-            devices: [...devices].map(([id, entry]) => ({
-              id,
-              focused: entry.focused,
-              visible: entry.visible,
-              idleMs: entry.lastFocusAt === 0 ? null : at - entry.lastFocusAt,
-              seenMs: at - entry.lastSeenAt
+            devices: [...pages.values()].map((page) => ({
+              id: page.deviceId,
+              mobile: page.mobile,
+              focused: page.focused,
+              visible: page.visible,
+              idleMs: page.lastFocusAt === 0 ? null : at - page.lastFocusAt,
+              seenMs: at - page.lastSeenAt
             }))
           })
         }
@@ -465,6 +477,14 @@ export function apply(ctx, config) {
     ]
     return () => {
       for (const dispose of disposers) dispose()
+      for (const page of pages.values()) {
+        try {
+          page.socket.terminate()
+        } catch {}
+      }
+      pages.clear()
+      clearInterval(heartbeat)
+      wss.close()
     }
-  }, 'notify-router: routes')
+  }, 'notify-router: routes and socket')
 }

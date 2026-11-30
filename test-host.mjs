@@ -1,12 +1,36 @@
-import { apply } from './index.js'
+/**
+ * Host harness: a real HTTP server carries the plugin's upgrade route, real
+ * `ws` clients stand in for pages, and a fake Cordis context replays session
+ * events. Nothing here talks to the running DSH profile.
+ */
+import { createServer } from 'node:http'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { WebSocket } from 'ws'
+
+process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'notify-router-test-'))
+process.env.DSH_PROFILE = 'web'
+
+const { apply } = await import('./index.js')
 
 const routes = new Map()
+const disposers = []
+let upgradeRoute = null
+let sessionListener = null
+
 const ctx = {
-  effect(fn) {
+  effect(fn, label) {
+    void label
     const dispose = fn()
+    if (typeof dispose === 'function') disposers.push(dispose)
     return dispose ?? (() => {})
   },
-  on() {},
+  on(event, handler, label) {
+    void label
+    if (event === 'session/event') sessionListener = handler
+    return () => {}
+  },
   connection: {
     fetch: {
       register(route) {
@@ -15,66 +39,152 @@ const ctx = {
         return () => routes.delete(key)
       }
     }
+  },
+  webServer: {
+    registerUpgrade(route) {
+      upgradeRoute = route
+      return () => { upgradeRoute = null }
+    }
   }
 }
 
 apply(ctx, { activeWindowMinutes: 1 })
 
-const call = async (path, method, payload) => {
-  const route = routes.get(`${path}|${method}`)
-  if (route === undefined) throw new Error(`route ${path} ${method} missing`)
-  const url = new URL(path, 'http://localhost')
-  if (payload && method === 'GET') for (const [k, v] of Object.entries(payload)) url.searchParams.set(k, v)
-  const request = new Request(url, {
-    method,
-    body: method === 'POST' ? JSON.stringify(payload) : undefined,
-    headers: method === 'POST' ? { 'content-type': 'application/json' } : undefined
-  })
-  const response = await route.fetch(request)
-  return { status: response.status, body: await response.json() }
+const server = createServer()
+server.on('upgrade', (request, socket, head) => {
+  upgradeRoute.handler(request, socket, head)
+})
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+const port = server.address().port
+
+const call = async (path) => {
+  const route = routes.get(`${path}|GET`)
+  if (route === undefined) throw new Error(`route ${path} missing`)
+  const response = await route.fetch(new Request(`http://localhost${path}`, { method: 'GET' }))
+  return await response.json()
 }
 
-const opened = new Set()
-const openLive = async (deviceId, mobile = false) => {
-  if (opened.has(deviceId)) return
-  opened.add(deviceId)
-  const route = routes.get('/api/notify-router/live|GET')
-  const request = new Request(`http://localhost/api/notify-router/live?deviceId=${deviceId}&mobile=${mobile ? '1' : '0'}`, { method: 'GET' })
-  await route.fetch(request)
-}
-const presence = async (deviceId, focused) => {
-  await openLive(deviceId)
-  return call('/api/notify-router/presence', 'POST', { deviceId, focused, visible: true })
-}
-const gate = (deviceId) => call('/api/notify-router/gate', 'GET', { deviceId })
+/** One browser page: its socket plus every ring message it received. */
+const openPage = (deviceId, mobile = false) => new Promise((resolve, reject) => {
+  const url = `ws://127.0.0.1:${port}/api/notify-router/ws?deviceId=${deviceId}${mobile ? '&mobile=1' : ''}`
+  const ws = new WebSocket(url)
+  const rings = []
+  ws.on('message', (raw) => rings.push(JSON.parse(String(raw))))
+  ws.once('open', () => resolve({
+    ws,
+    rings,
+    focus: (focused) => ws.send(JSON.stringify({ type: 'focus', focused, visible: true })),
+    attention: (message) => ws.send(JSON.stringify({ type: 'attention', ...message })),
+    close: () => ws.close()
+  }))
+  ws.once('error', reject)
+})
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+/** Let the Host accept a focus report and finish any async delivery. */
+const settle = () => sleep(120)
 
 const results = []
-const check = (name, actual, expected) => results.push({ name, actual, expected, ok: actual === expected })
+const check = (name, actual, expected) => results.push({ name, actual, expected, ok: JSON.stringify(actual) === JSON.stringify(expected) })
 
-check('no device yet', (await gate('a')).body.reason, 'no-device')
-await presence('a', true)
-check('a elected after focusing', (await gate('a')).body.active, true)
-check('b excluded', (await gate('b')).body.reason, 'other-device')
-await presence('b', true)
-check('b takes over', (await gate('b')).body.active, true)
-check('a excluded', (await gate('a')).body.reason, 'other-device')
-await presence('b', false)
-check('b still elected after blur', (await gate('b')).body.active, true)
-check('b reason recent', (await gate('b')).body.reason, 'recent')
-await presence('a', true)
-check('a takes back', (await gate('a')).body.active, true)
+const session = { id: 'session-aaaa1111', title: '自研通知插件' }
+const turnEnd = (turn, reason = 'completed', extra = {}) => ({
+  type: 'turn/end',
+  data: { turn, reason: { kind: reason } },
+  ...extra
+})
 
-const state = await call('/api/notify-router/state', 'GET')
-check('state lists two devices', state.body.devices.length, 2)
+const a = await openPage('device-a')
+const b = await openPage('device-b')
 
-// A phone never holds the desk seat: its page cannot show notifications.
-routes.clear()
-apply(ctx, { activeWindowMinutes: 5 })
-await openLive('ios', true)
-const phoneVerdict = await gate('ios')
-check('phone is never elected', phoneVerdict.body.active, false)
+check('two pages connected', (await call('/api/notify-router/state')).devices.length, 2)
 
-for (const row of results) console.log(`${row.ok ? 'PASS' : 'FAIL'}  ${row.name}  (got ${JSON.stringify(row.actual)}, expected ${JSON.stringify(row.expected)})`)
+await b.focus(true)
+await settle()
+check('focused page is elected', (await call('/api/notify-router/state')).election.device !== null, true)
+
+sessionListener(session, turnEnd(1))
+await settle()
+check('ring reaches the focused page', b.rings.length, 1)
+check('other page stays silent', a.rings.length, 0)
+check('ring carries the label', b.rings[0]?.title, '回复完成 · 自研通知插件')
+check('ring kind is done', b.rings[0]?.kind, 'done')
+
+await a.focus(true)
+await settle()
+sessionListener(session, turnEnd(2))
+await settle()
+check('newer focus takes the seat', a.rings.length, 1)
+check('previous page stops ringing', b.rings.length, 1)
+
+// A page that closes is dropped without waiting for a timeout.
+b.close()
+await sleep(200)
+check('closed page leaves the table', (await call('/api/notify-router/state')).devices.length, 1)
+
+// A failed turn says so.
+sessionListener(session, turnEnd(3, 'error'))
+await settle()
+check('failure label', a.rings.at(-1)?.title, '出错 · 自研通知插件')
+check('failure kind', a.rings.at(-1)?.kind, 'error')
+
+// A deliberate cancellation is not news.
+sessionListener(session, turnEnd(4, 'aborted'))
+await settle()
+check('aborted turn is silent', a.rings.length, 2)
+
+// Subagent sessions never ring.
+sessionListener({ ...session, id: 'session-bbbb2222', parentId: 'session-aaaa1111' }, turnEnd(1))
+await settle()
+check('subagent turn is silent', a.rings.length, 2)
+
+// The same event reported twice within a minute rings once.
+sessionListener(session, turnEnd(5))
+sessionListener(session, turnEnd(5))
+await settle()
+check('duplicate delivery is dropped', a.rings.length, 3)
+
+// A phone page never holds the desk seat but can raise attention requests.
+const seat = (await call('/api/notify-router/state')).election.device
+const phone = await openPage('device-phone', true)
+await phone.focus(true)
+await settle()
+check('phone never takes the seat', (await call('/api/notify-router/state')).election.device, seat)
+phone.close()
+await settle()
+
+// Attention raised by a page is decided by the Host.
+await a.focus(true)
+await settle()
+a.attention({ kind: 'approval', key: 'k1', sessionId: 'session-aaaa1111', title: '等待审批 · 自研通知插件', body: 'bash' })
+await settle()
+check('attention rings the desk', a.rings.at(-1)?.kind, 'approval')
+check('attention keeps its title', a.rings.at(-1)?.title, '等待审批 · 自研通知插件')
+
+// A page that stops answering pings is dropped without any close frame, which
+// is what a frozen or silently disconnected tab looks like.
+const frozen = await openPage('device-frozen')
+await frozen.focus(true)
+await settle()
+check('frozen page is present', (await call('/api/notify-router/state')).devices.length, 2)
+frozen.ws._socket.pause()
+await sleep(16000)
+check('silent page is dropped by the heartbeat', (await call('/api/notify-router/state')).devices.length, 1)
+frozen.ws.terminate()
+
+// Leaving: focus lost long ago means nobody is at the desk.
+for (const page of [a]) page.close()
+await sleep(200)
+const idle = await call('/api/notify-router/state')
+check('every page gone', idle.devices.length, 0)
+check('no device reason', idle.election.reason, 'no-device')
+
+for (const row of results) {
+  console.log(`${row.ok ? 'PASS' : 'FAIL'}  ${row.name}  (got ${JSON.stringify(row.actual)}, expected ${JSON.stringify(row.expected)})`)
+}
 const failed = results.filter((row) => !row.ok).length
 console.log(failed === 0 ? 'ALL PASS' : `${failed} FAILED`)
+
+for (const dispose of disposers) dispose()
+server.close()
 process.exit(failed === 0 ? 0 : 1)
