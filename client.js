@@ -200,12 +200,9 @@ window.__ModuleLoader__.load({
           return
         }
         const focused = focusedNow()
-        // "Looking at the session" is a good enough reason to skip a completion
-        // notice, but not a blocking request: the approval card can sit out of
-        // view in the same session, and staying silent there is how a turn gets
-        // stuck for minutes with nobody noticing.
-        const blocking = payload.kind === 'approval' || payload.kind === 'question'
-        if (!blocking && focused && isViewing(sessionId)) {
+        // One rule for every kind: a page that is in front and showing this
+        // session is already displaying the thing, so it stays quiet.
+        if (focused && isViewing(sessionId)) {
           report(payload, { rang: false, reason: 'looking' })
           return
         }

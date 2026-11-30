@@ -183,19 +183,18 @@ sessionListener({ ...session, id: 'session-bbbb2222', parentId: 'session-aaaa111
 await settle()
 check('subagent approval is silent', a.rings.length, beforeApproval + 1)
 
-// An approval must still be announced when the phone page is the one in front:
-// the in-app card may not be visible, and the turn stays blocked meanwhile.
+// A phone page in the foreground is already showing the card, so an approval
+// waits instead of pushing a second copy of the same reminder.
 for (const page of [a]) page.close()
 await sleep(200)
 const awakePhone = await openPage('device-phone', true)
 await awakePhone.focus(true)
 await settle()
-// Another session, because two approvals in one session collapse inside the
-// five-second window that makes the page and session-log paths agree.
 sessionListener({ ...session, id: 'session-cccc3333' }, { type: 'approval/asked', data: { id: 'a3', toolName: 'bash' } })
 await sleep(250)
-const pushedTrail = (await call('/api/notify-router/state')).trail
-check('approval pushes even with the phone awake', pushedTrail.some((entry) => entry.type === 'push-start' && entry.kind === 'approval'), true)
+const awakeTrail = (await call('/api/notify-router/state')).trail
+check('approval waits while the phone is in front', awakeTrail.some((entry) => entry.type === 'skip' && entry.reason === 'phone-awake'), true)
+check('no push while the phone is in front', awakeTrail.some((entry) => entry.type === 'push-start'), false)
 await awakePhone.close()
 await settle()
 

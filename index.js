@@ -174,10 +174,6 @@ export function apply(ctx, config) {
    */
   function deliver(payload) {
     const verdict = elect()
-    // A blocking request must reach the person even when the phone page is the
-    // one in front: the in-app card can sit out of view, and silence there
-    // strands the turn until someone notices.
-    const blocking = payload.kind === 'approval' || payload.kind === 'question'
     if (verdict.device !== null) {
       const page = pages.get(verdict.device)
       if (page !== undefined && page.socket.readyState === WebSocket.OPEN) {
@@ -195,7 +191,9 @@ export function apply(ctx, config) {
         }
       }
     }
-    if (!blocking && phoneAwake()) {
+    // A phone page in the foreground is being looked at, so its card is already
+    // in front of the person; pushing there would be the same reminder twice.
+    if (phoneAwake()) {
       note('skip', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'phone-awake' })
       return 'skip'
     }
