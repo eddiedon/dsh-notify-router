@@ -316,10 +316,12 @@ export function apply(ctx, config) {
           const mobile = new URL(request.url, 'http://localhost').searchParams.get('mobile') === '1'
           const encoder = new TextEncoder()
           let streamController
+          let keepAlive
           let closed = false
           const finish = () => {
             if (closed) return
             closed = true
+            clearInterval(keepAlive)
             if (live.get(deviceId) === streamController) live.delete(deviceId)
             note('live-close', { device: deviceId.slice(0, 8) })
             try {
@@ -335,6 +337,15 @@ export function apply(ctx, config) {
               devices.set(deviceId, { ...previous, mobile })
               note('live-open', { device: deviceId.slice(0, 8), mobile })
               controller.enqueue(encoder.encode(': live\n\n'))
+              // Writing is also the only reliable way to notice a dead socket:
+              // if the tab is gone, this enqueue throws and the device is dropped.
+              keepAlive = setInterval(() => {
+                try {
+                  controller.enqueue(encoder.encode(': keep\n\n'))
+                } catch {
+                  finish()
+                }
+              }, 15000)
               request.signal?.addEventListener('abort', finish)
             },
             cancel: finish
