@@ -141,6 +141,36 @@ export function apply(ctx, config) {
         if (text !== '') lastText.set(eventSession, text)
         return
       }
+      // Approval and question requests travel as session events too; mirror the
+      // page's two attention kinds so the phone sees the same four events.
+      if (event?.type === 'approval/requested' || event?.type === 'user-question/requested'
+        || event?.type === 'question/requested') {
+        if (session?.parentId !== undefined && session?.parentId !== null) return
+        if (elect().device !== null) return
+        const windowMs = activeWindowMinutes * 60000
+        const phoneWatching = [...devices].some(([id, entry]) => entry.mobile && live.has(id)
+          && entry.focused && now() - entry.lastFocusAt <= windowMs)
+        if (phoneWatching) return
+        const approval = event.type === 'approval/requested'
+        const data = event.data ?? {}
+        const detail = approval
+          ? (data.toolName ?? data.tool ?? '')
+          : (data.questions?.[0]?.question ?? data.question ?? '')
+        const key = `${eventSession}:${event.type}:${String(data.key ?? '')}`
+        const at = now()
+        const previous = pushed.get(key)
+        if (previous !== undefined && at - previous < 60000) return
+        pushed.set(key, at)
+        if (pushed.size > 64) pushed.delete(pushed.keys().next().value)
+        const title = typeof session?.title === 'string' && session.title !== '' ? session.title : eventSession
+        note('host-push', { session: eventSession.slice(0, 8), kind: approval ? 'approval' : 'question' })
+        void pushAll({
+          title: `${approval ? '等待审批' : '等待回答'} · ${title}`,
+          body: String(detail).replace(/\s+/g, ' ').trim().slice(0, 180),
+          sessionId: eventSession
+        })
+        return
+      }
       if (event?.type !== 'turn/end') return
       // Subagent sessions are steps inside their parent turn; stay quiet.
       if (session?.parentId !== undefined && session?.parentId !== null) return
