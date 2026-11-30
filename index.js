@@ -49,7 +49,14 @@ function clampMinutes(value, fallback) {
 
 export function apply(ctx, config) {
   const options = {
-    activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 15)
+    activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 15),
+    // A device only counts while it keeps reporting. A closed app (iOS
+    // suspends its timers, a desktop tab that was closed outright) stops
+    // reporting and therefore drops out of the election entirely, instead of
+    // holding the "active" seat for the whole window and swallowing the push.
+    presenceTtlMs: Number.isFinite(Number(config?.presenceTtlSeconds))
+      ? Math.max(1000, Number(config.presenceTtlSeconds) * 1000)
+      : 120000
   }
   /** Small ring of decisions, newest last, exposed through /state for the settings page. */
   const trail = []
@@ -152,7 +159,12 @@ export function apply(ctx, config) {
     const windowMs = activeWindowMinutes * 60000
     let bestId = null
     let best = null
+    let stale = false
     for (const [id, entry] of devices) {
+      if (at - entry.lastSeenAt > options.presenceTtlMs) {
+        stale = true
+        continue
+      }
       if (best === null
         || entry.lastFocusSeq > best.lastFocusSeq
         || (entry.lastFocusSeq === best.lastFocusSeq && entry.lastFocusAt > best.lastFocusAt)) {
@@ -160,7 +172,9 @@ export function apply(ctx, config) {
         best = entry
       }
     }
-    if (best === null || best.lastFocusAt === 0) return { device: null, reason: 'no-device' }
+    if (best === null || best.lastFocusAt === 0) {
+      return { device: null, reason: stale ? 'stale' : 'no-device' }
+    }
     const idleMs = at - best.lastFocusAt
     if (idleMs > windowMs) return { device: null, reason: 'idle', idleMs }
     return {

@@ -6,6 +6,7 @@ const ctx = {
     const dispose = fn()
     return dispose ?? (() => {})
   },
+  on() {},
   connection: {
     fetch: {
       register(route) {
@@ -54,6 +55,17 @@ check('a takes back', (await gate('a')).body.active, true)
 
 const state = await call('/api/notify-router/state', 'GET')
 check('state lists two devices', state.body.devices.length, 2)
+
+// A device that stops reporting (closed app) must drop out of the election,
+// otherwise it holds the "active" seat and the phone push never fires.
+routes.clear()
+apply(ctx, { activeWindowMinutes: 5, presenceTtlSeconds: 1 })
+await presence('phone', true)
+check('reporting device is elected', (await gate('phone')).body.active, true)
+await new Promise((resolve) => setTimeout(resolve, 1200))
+const staleVerdict = await gate('phone')
+check('silent device drops out', staleVerdict.body.active, false)
+check('silent device reason is stale', staleVerdict.body.reason, 'stale')
 
 for (const row of results) console.log(`${row.ok ? 'PASS' : 'FAIL'}  ${row.name}  (got ${JSON.stringify(row.actual)}, expected ${JSON.stringify(row.expected)})`)
 const failed = results.filter((row) => !row.ok).length
