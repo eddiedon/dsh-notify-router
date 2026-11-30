@@ -163,6 +163,9 @@ window.__ModuleLoader__.load({
       const liveSource = typeof EventSource === 'undefined'
         ? null
         : new EventSource(`/api/notify-router/live?deviceId=${encodeURIComponent(deviceId)}&mobile=${isMobileDevice ? '1' : '0'}`)
+      // Re-announce focus on every (re)connect: the Host forgets device state
+      // when it reloads, and a page that stays focused fires no new focus event.
+      if (liveSource !== null) liveSource.onopen = () => report()
       report()
 
       const askGate = async () => {
