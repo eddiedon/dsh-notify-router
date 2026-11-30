@@ -73,7 +73,6 @@ export function apply(ctx, config) {
     if (trail.length > 40) trail.shift()
     console.error('[notify-router]', new Date().toISOString(), type, JSON.stringify(detail))
   }
-
   /**
    * Open page connections. Keyed per socket, not per device: two tabs of the
    * same browser share a device id but are two candidates, and only the one
@@ -245,7 +244,10 @@ export function apply(ctx, config) {
       if (event?.type === 'approval/asked') {
         if (session?.parentId !== undefined && session?.parentId !== null) return
         if (session?.origin === 'subagent') return
-        if (dedupe(`${sessionId}:approval:${String(event.data?.id ?? '')}`)) return
+        // Same key a page's attention report uses, so a Host that learns about
+        // the approval from the session log and a page that reports it at the
+        // same moment still produce exactly one reminder.
+        if (dedupe(`${sessionId}:approval`, 5000)) return
         const title = typeof session?.title === 'string' && session.title !== '' ? session.title : sessionId
         const tool = String(event.data?.toolName ?? '')
         const reason = String(event.data?.reason ?? '')

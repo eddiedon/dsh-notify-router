@@ -190,7 +190,9 @@ await sleep(200)
 const awakePhone = await openPage('device-phone', true)
 await awakePhone.focus(true)
 await settle()
-sessionListener(session, { type: 'approval/asked', data: { id: 'a3', toolName: 'bash' } })
+// Another session, because two approvals in one session collapse inside the
+// five-second window that makes the page and session-log paths agree.
+sessionListener({ ...session, id: 'session-cccc3333' }, { type: 'approval/asked', data: { id: 'a3', toolName: 'bash' } })
 await sleep(250)
 const pushedTrail = (await call('/api/notify-router/state')).trail
 check('approval pushes even with the phone awake', pushedTrail.some((entry) => entry.type === 'push-start' && entry.kind === 'approval'), true)
