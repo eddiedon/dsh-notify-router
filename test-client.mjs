@@ -181,6 +181,13 @@ check('stays quiet while looking at it', notifications.length, 0)
 const looking = calls.filter((c) => c.url.includes('/decision')).at(-1)
 check('records why it stayed quiet', JSON.parse(looking.body).reason, 'looking')
 
+// A blocking approval rings even while the page is being watched: the card can
+// sit out of view inside the same session, and silence there strands the turn.
+const audioBefore = audioStates.length
+socket.receive({ type: 'ring', kind: 'approval', title: '等待审批 · demo', body: 'bash', sessionId: 's1' })
+await tick()
+check('approval rings even while looking', audioStates.length, audioBefore + 1)
+
 // Focused on another window: the tone still rings.
 hasFocus = true
 viewed.clear()
