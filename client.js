@@ -200,9 +200,12 @@ window.__ModuleLoader__.load({
           return
         }
         const focused = focusedNow()
-        // One rule for every kind: a page that is in front and showing this
-        // session is already displaying the thing, so it stays quiet.
-        if (focused && isViewing(sessionId)) {
+        // A page that is in front and showing the session already has the card
+        // on screen, which is enough for a completion notice. A blocking request
+        // is not the same thing: it stops the turn until someone acts, so it
+        // rings even while the page is being watched.
+        const blocking = payload.kind === 'approval' || payload.kind === 'question'
+        if (!blocking && focused && isViewing(sessionId)) {
           report(payload, { rang: false, reason: 'looking' })
           return
         }
