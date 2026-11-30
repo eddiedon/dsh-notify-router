@@ -142,6 +142,9 @@ export function apply(ctx, config) {
         return
       }
       if (event?.type !== 'turn/end') return
+      // Subagent sessions are steps inside their parent turn; stay quiet.
+      if (session?.parentId !== undefined && session?.parentId !== null) return
+      if (session?.origin === 'subagent') return
       if (elect().device !== null) return
       // One window for everything: a phone focused within it is being used.
       const phoneAwake = [...devices].some(([id, entry]) => entry.mobile && live.has(id)

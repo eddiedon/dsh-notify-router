@@ -333,6 +333,8 @@ window.__ModuleLoader__.load({
 
       let previousRunning = new Map()
       const runs = new Map()
+      /** Sessions spawned by another session stay silent. */
+      const subagents = new Set()
 
       /** Read the failure signals of one session, when a chat view is bound. */
       const readDetail = (sessionId) => {
@@ -374,6 +376,10 @@ window.__ModuleLoader__.load({
         const next = new Map()
         for (const summary of list) {
           if (summary === null || typeof summary !== 'object' || typeof summary.id !== 'string') continue
+          if (summary.parentId !== undefined && summary.parentId !== null) {
+            subagents.add(summary.id)
+            continue
+          }
           const running = summary.running === true
           next.set(summary.id, running)
           const was = previousRunning.get(summary.id)
@@ -418,6 +424,7 @@ window.__ModuleLoader__.load({
         const next = readPending()
         for (const [id, key] of next) {
           if (previousPending.get(id) === key) continue
+          if (subagents.has(id)) continue
           const status = [...ctx.uiSession.sessionStatus.getSnapshot()].find(([sid]) => sid === id)?.[1]
           const interaction = status?.pendingInteraction
           const approval = interaction?.kind === 'approval'
