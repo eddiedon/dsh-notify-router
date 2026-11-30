@@ -107,6 +107,31 @@ export function apply(ctx, config) {
     return statuses
   }
 
+  /**
+   * Host-side fallback: when a turn ends and no browser device is active, push
+   * directly. Pages only report on events they see, so this keeps the phone
+   * reachable even when every page is closed.
+   */
+  const pushed = new Map()
+  ctx.on('session/event', (session, event) => {
+    try {
+      if (event?.type !== 'turn/end') return
+      if (elect().device !== null) return
+      const sessionId = typeof session?.id === 'string' ? session.id : ''
+      const key = `${sessionId}:${String(event.data?.turn ?? '')}`
+      const at = now()
+      const previous = pushed.get(key)
+      if (previous !== undefined && at - previous < 60000) return
+      pushed.set(key, at)
+      if (pushed.size > 64) pushed.delete(pushed.keys().next().value)
+      const title = typeof session?.title === 'string' && session.title !== '' ? session.title : sessionId
+      note('host-push', { session: sessionId.slice(0, 8) })
+      void pushAll({ title: `回复完成 · ${title}`, body: title, sessionId })
+    } catch (error) {
+      note('host-push-error', { message: String(error) })
+    }
+  }, 'notify-router: host-side push fallback')
+
   function record(deviceId, payload) {
     const at = now()
     const previous = devices.get(deviceId)
