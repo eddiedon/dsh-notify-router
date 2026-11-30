@@ -1,0 +1,70 @@
+/* dsh-notify-router service worker: receives pushes and opens the session. */
+self.addEventListener('install', () => {
+  self.skipWaiting()
+})
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim())
+})
+
+function targetUrl(sessionId) {
+  // DSH's client already understands `?dshSession=<id>` and opens that session
+  // on boot, so the deep link reuses it instead of inventing a parameter.
+  const path = sessionId === '' ? '/' : `/?dshSession=${encodeURIComponent(sessionId)}`
+  return new URL(path, self.location.origin).href
+}
+
+self.addEventListener('push', (event) => {
+  let payload = {}
+  try {
+    payload = event.data ? event.data.json() : {}
+  } catch {
+    payload = {}
+  }
+  const title = typeof payload.title === 'string' ? payload.title : 'DSH'
+  const body = typeof payload.body === 'string' ? payload.body : ''
+  const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : ''
+  event.waitUntil(self.registration.showNotification(title, {
+    body,
+    tag: sessionId === '' ? 'notify-router' : `notify-router:${sessionId}`,
+    data: { sessionId }
+  }))
+})
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  const data = event.notification.data ?? {}
+  const sessionId = typeof data.sessionId === 'string' ? data.sessionId : ''
+  const target = targetUrl(sessionId)
+  event.waitUntil((async () => {
+    // Our worker scope is /api/notify-router/, so it does not control the page and
+    // postMessage would never reach it. Focus the existing window and navigate it
+    // to the deep link instead; that works for any same-origin window.
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+    const existing = windows.find((client) => {
+      try {
+        return new URL(client.url).origin === self.location.origin
+      } catch {
+        return false
+      }
+    })
+    if (existing !== undefined) {
+      try {
+        await existing.focus()
+      } catch {}
+      if (sessionId !== '') {
+        try {
+          const navigated = await existing.navigate(target)
+          if (navigated !== null) return
+        } catch {}
+        try {
+          await self.clients.openWindow(target)
+        } catch {}
+      }
+      return
+    }
+    try {
+      await self.clients.openWindow(target)
+    } catch {}
+  })())
+})

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Notification router",
+    "description": "The Host elects the device you used most recently and only that device rings or shows a system notification; nothing rings once you move away.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,8 @@
+# dsh-notify-router bundle patch: one Loader row whose Host half owns the
+# device election and serves the browser half through dsh.client.
+- insert:
+    - id: notify-router
+      name: '@local/dsh-notify-router'
+      config:
+        activeWindowMinutes: 15
+        vapidSubject: 'mailto:admin@example.com'

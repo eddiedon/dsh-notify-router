@@ -1,0 +1,310 @@
+/**
+ * dsh-notify-router — Host half.
+ *
+ * Tracks which browser device most recently had the Harness page focused and
+ * answers "may I notify?" for each page. Pages are the only notifiers, so this
+ * election decides which single device rings; a device that stays idle longer
+ * than the active window is no longer elected, so nobody rings.
+ */
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+import { createVapidKeys, sendPush } from './push.js'
+
+const ROUTES = {
+  presence: '/api/notify-router/presence',
+  gate: '/api/notify-router/gate',
+  state: '/api/notify-router/state',
+  decision: '/api/notify-router/decision',
+  pushKey: '/api/notify-router/push-key',
+  subscribe: '/api/notify-router/subscribe',
+  fallback: '/api/notify-router/fallback',
+  worker: '/api/notify-router/sw.js'
+}
+
+/** Profile-owned state file: VAPID keys plus the registered push subscriptions. */
+function statePath() {
+  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  const profile = process.env.DSH_PROFILE ?? 'web'
+  return join(home, 'profiles', profile, 'notify-router.json')
+}
+
+export const inject = ['connection']
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store'
+    }
+  })
+}
+
+function clampMinutes(value, fallback) {
+  const minutes = Number(value)
+  if (!Number.isFinite(minutes)) return fallback
+  return Math.min(240, Math.max(1, Math.round(minutes)))
+}
+
+export function apply(ctx, config) {
+  const options = {
+    activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 15)
+  }
+  /** Small ring of decisions, newest last, exposed through /state for the settings page. */
+  const trail = []
+  const note = (type, detail) => {
+    trail.push({ at: new Date().toISOString(), type, ...detail })
+    if (trail.length > 40) trail.shift()
+    console.error('[notify-router]', new Date().toISOString(), type, JSON.stringify(detail))
+  }
+
+  /** deviceId -> { focused, visible, lastFocusAt, lastSeenAt } */
+  const devices = new Map()
+  const now = () => Date.now()
+
+  const subject = typeof config?.vapidSubject === 'string' && config.vapidSubject !== ''
+    ? config.vapidSubject
+    : 'mailto:admin@example.com'
+  let store = {}
+  try {
+    store = JSON.parse(readFileSync(statePath(), 'utf8'))
+  } catch {}
+  if (store === null || typeof store !== 'object') store = {}
+  if (store.vapid?.publicKey === undefined) store.vapid = createVapidKeys()
+  if (!Array.isArray(store.subscriptions)) store.subscriptions = []
+  const saveStore = () => {
+    try {
+      mkdirSync(dirname(statePath()), { recursive: true })
+      writeFileSync(statePath(), JSON.stringify(store, null, 2))
+    } catch (error) {
+      note('store-error', { message: String(error) })
+    }
+  }
+  saveStore()
+
+  /** The active window: a saved override wins over the patch-layer default. */
+  let activeWindowMinutes = clampMinutes(store.activeWindowMinutes ?? options.activeWindowMinutes, 15)
+
+  /** Push one payload to every registered device, dropping dead subscriptions. */
+  const pushAll = async (payload) => {
+    const statuses = []
+    for (const subscription of [...store.subscriptions]) {
+      try {
+        const result = await sendPush(subscription, payload, store.vapid, subject)
+        statuses.push(result.status)
+        if (result.gone) {
+          store.subscriptions = store.subscriptions.filter((entry) => entry.endpoint !== subscription.endpoint)
+          saveStore()
+        }
+      } catch (error) {
+        statuses.push(String(error))
+      }
+    }
+    note('push', { subscriptions: statuses.length, statuses })
+    return statuses
+  }
+
+  function record(deviceId, payload) {
+    const at = now()
+    const previous = devices.get(deviceId)
+    const focused = payload.focused === true
+    const entry = {
+      focused,
+      visible: payload.visible === true,
+      lastFocusAt: focused ? at : (previous?.lastFocusAt ?? 0),
+      lastSeenAt: at
+    }
+    devices.set(deviceId, entry)
+    return entry
+  }
+
+  function elect() {
+    const at = now()
+    const windowMs = activeWindowMinutes * 60000
+    let bestId = null
+    let best = null
+    for (const [id, entry] of devices) {
+      if (best === null || entry.lastFocusAt > best.lastFocusAt) {
+        bestId = id
+        best = entry
+      }
+    }
+    if (best === null || best.lastFocusAt === 0) return { device: null, reason: 'no-device' }
+    const idleMs = at - best.lastFocusAt
+    if (idleMs > windowMs) return { device: null, reason: 'idle', idleMs }
+    return {
+      device: bestId,
+      reason: best.focused ? 'focused' : 'recent',
+      focused: best.focused,
+      idleMs
+    }
+  }
+
+  ctx.effect(() => {
+    const disposers = [
+      ctx.connection.fetch.register({
+        path: ROUTES.presence,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const body = await request.json().catch(() => null)
+          if (body === null || typeof body.deviceId !== 'string' || body.deviceId.length === 0) {
+            return json({ ok: false, error: 'invalid presence' }, 400)
+          }
+          const entry = record(body.deviceId, body)
+          return json({ ok: true, device: body.deviceId, lastFocusAt: entry.lastFocusAt })
+        }
+      }),
+      ctx.connection.fetch.register({
+        path: ROUTES.gate,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const deviceId = new URL(request.url, 'http://localhost').searchParams.get('deviceId')
+          const election = elect()
+          if (election.device === null) {
+            note('gate', { device: deviceId?.slice(0, 8) ?? null, active: false, reason: election.reason })
+            return json({ ok: true, active: false, reason: election.reason })
+          }
+          if (deviceId !== null && election.device !== deviceId) {
+            note('gate', { device: deviceId.slice(0, 8), active: false, reason: 'other-device', elected: election.device.slice(0, 8) })
+            return json({ ok: true, active: false, reason: 'other-device', device: election.device })
+          }
+          note('gate', { device: deviceId?.slice(0, 8) ?? null, active: true, reason: election.reason })
+          return json({
+            ok: true,
+            active: true,
+            reason: election.reason,
+            device: election.device,
+            idleMs: election.idleMs
+          })
+        }
+      }),
+      ctx.connection.fetch.register({
+        path: ROUTES.decision,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const body = await request.json().catch(() => null)
+          if (body === null || typeof body.deviceId !== 'string') {
+            return json({ ok: false, error: 'invalid decision' }, 400)
+          }
+          note('notify', {
+            device: body.deviceId.slice(0, 8),
+            kind: typeof body.kind === 'string' ? body.kind : null,
+            session: typeof body.sessionId === 'string' ? body.sessionId.slice(0, 8) : null,
+            focused: body.focused === true,
+            viewing: body.viewing === true,
+            rang: body.rang === true
+          })
+          return json({ ok: true })
+        }
+      }),
+      ctx.connection.fetch.register({
+        path: ROUTES.pushKey,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: () => json({ ok: true, key: store.vapid.publicKey })
+      }),
+      ctx.connection.fetch.register({
+        path: '/api/notify-router/config',
+        methods: ['GET', 'POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'GET') {
+            return json({ ok: true, activeWindowMinutes })
+          }
+          const body = await request.json().catch(() => null)
+          if (body === null || typeof body.activeWindowMinutes !== 'number') {
+            return json({ ok: false, error: 'invalid config' }, 400)
+          }
+          activeWindowMinutes = clampMinutes(body.activeWindowMinutes, activeWindowMinutes)
+          store.activeWindowMinutes = activeWindowMinutes
+          saveStore()
+          note('config', { activeWindowMinutes })
+          return json({ ok: true, activeWindowMinutes })
+        }
+      }),
+      ctx.connection.fetch.register({
+        path: ROUTES.worker,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: () => new Response(readFileSync(new URL('./sw.js', import.meta.url), 'utf8'), {
+          headers: {
+            'content-type': 'text/javascript; charset=utf-8',
+            'cache-control': 'no-store'
+          }
+        })
+      }),
+      ctx.connection.fetch.register({
+        path: ROUTES.subscribe,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const body = await request.json().catch(() => null)
+          const keys = body?.keys
+          if (body === null || typeof body.endpoint !== 'string'
+            || typeof keys?.p256dh !== 'string' || typeof keys?.auth !== 'string') {
+            return json({ ok: false, error: 'invalid subscription' }, 400)
+          }
+          const existing = store.subscriptions.find((entry) => entry.endpoint === body.endpoint)
+          if (existing === undefined) {
+            store.subscriptions.push({
+              endpoint: body.endpoint,
+              keys: { p256dh: keys.p256dh, auth: keys.auth },
+              createdAt: new Date().toISOString()
+            })
+          } else {
+            existing.keys = { p256dh: keys.p256dh, auth: keys.auth }
+          }
+          saveStore()
+          note('subscribe', { host: new URL(body.endpoint).host, total: store.subscriptions.length })
+          return json({ ok: true, total: store.subscriptions.length })
+        }
+      }),
+      ctx.connection.fetch.register({
+        path: ROUTES.fallback,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const body = await request.json().catch(() => null)
+          if (body === null) return json({ ok: false, error: 'invalid fallback' }, 400)
+          const election = elect()
+          if (election.device !== null) return json({ ok: true, skipped: 'device-active' })
+          const statuses = await pushAll({
+            title: typeof body.title === 'string' ? body.title : 'DSH',
+            body: typeof body.body === 'string' ? body.body : '',
+            sessionId: typeof body.sessionId === 'string' ? body.sessionId : ''
+          })
+          return json({ ok: true, statuses })
+        }
+      }),
+      ctx.connection.fetch.register({
+        path: ROUTES.state,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: () => {
+          const at = now()
+          return json({
+            ok: true,
+            activeWindowMinutes,
+            election: elect(),
+            subscriptions: store.subscriptions.length,
+            trail: trail.slice(-20),
+            devices: [...devices].map(([id, entry]) => ({
+              id,
+              focused: entry.focused,
+              visible: entry.visible,
+              idleMs: entry.lastFocusAt === 0 ? null : at - entry.lastFocusAt,
+              seenMs: at - entry.lastSeenAt
+            }))
+          })
+        }
+      })
+    ]
+    return () => {
+      for (const dispose of disposers) dispose()
+    }
+  }, 'notify-router: routes')
+}
