@@ -34,7 +34,18 @@ const call = async (path, method, payload) => {
   return { status: response.status, body: await response.json() }
 }
 
-const presence = (deviceId, focused) => call('/api/notify-router/presence', 'POST', { deviceId, focused, visible: true })
+const opened = new Set()
+const openLive = async (deviceId, mobile = false) => {
+  if (opened.has(deviceId)) return
+  opened.add(deviceId)
+  const route = routes.get('/api/notify-router/live|GET')
+  const request = new Request(`http://localhost/api/notify-router/live?deviceId=${deviceId}&mobile=${mobile ? '1' : '0'}`, { method: 'GET' })
+  await route.fetch(request)
+}
+const presence = async (deviceId, focused) => {
+  await openLive(deviceId)
+  return call('/api/notify-router/presence', 'POST', { deviceId, focused, visible: true })
+}
 const gate = (deviceId) => call('/api/notify-router/gate', 'GET', { deviceId })
 
 const results = []
@@ -59,7 +70,7 @@ check('state lists two devices', state.body.devices.length, 2)
 // A phone never holds the desk seat: its page cannot show notifications.
 routes.clear()
 apply(ctx, { activeWindowMinutes: 5 })
-await call('/api/notify-router/presence', 'POST', { deviceId: 'ios', focused: true, visible: true, mobile: true })
+await openLive('ios', true)
 const phoneVerdict = await gate('ios')
 check('phone is never elected', phoneVerdict.body.active, false)
 
