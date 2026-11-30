@@ -175,6 +175,10 @@ export function apply(ctx, config) {
    */
   function deliver(payload) {
     const verdict = elect()
+    // A blocking request must reach the person even when the phone page is the
+    // one in front: the in-app card can sit out of view, and silence there
+    // strands the turn until someone notices.
+    const blocking = payload.kind === 'approval' || payload.kind === 'question'
     if (verdict.device !== null) {
       const page = pages.get(verdict.device)
       if (page !== undefined && page.socket.readyState === WebSocket.OPEN) {
@@ -192,7 +196,7 @@ export function apply(ctx, config) {
         }
       }
     }
-    if (phoneAwake()) {
+    if (!blocking && phoneAwake()) {
       note('skip', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'phone-awake' })
       return 'skip'
     }
@@ -234,6 +238,24 @@ export function apply(ctx, config) {
       if (event?.type === 'assistant/message') {
         const text = assistantTextOf(event.data)
         if (text !== '') lastText.set(sessionId, text)
+        return
+      }
+      // Approvals are recorded as session events, so the Host can announce one
+      // without any page being open — which is the case that used to be silent.
+      if (event?.type === 'approval/asked') {
+        if (session?.parentId !== undefined && session?.parentId !== null) return
+        if (session?.origin === 'subagent') return
+        if (dedupe(`${sessionId}:approval:${String(event.data?.id ?? '')}`)) return
+        const title = typeof session?.title === 'string' && session.title !== '' ? session.title : sessionId
+        const tool = String(event.data?.toolName ?? '')
+        const reason = String(event.data?.reason ?? '')
+        const body = (reason !== '' ? reason : tool).replace(/\s+/g, ' ').trim()
+        deliver({
+          kind: 'approval',
+          title: `等待审批 · ${title}`,
+          body: body.length > 180 ? `${body.slice(0, 179)}…` : body,
+          sessionId
+        })
         return
       }
       if (event?.type !== 'turn/end') return

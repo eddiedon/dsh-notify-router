@@ -153,29 +153,59 @@ check('phone never takes the seat', (await call('/api/notify-router/state')).ele
 phone.close()
 await settle()
 
-// Attention raised by a page is decided by the Host.
+// A question is raised by a page (it has no session event) and decided here.
 await a.focus(true)
 await settle()
-a.attention({ kind: 'approval', key: 'k1', sessionId: 'session-aaaa1111', title: '等待审批 · 自研通知插件', body: 'bash' })
+a.attention({ kind: 'question', key: 'q1', sessionId: 'session-aaaa1111', title: '等待回答 · 自研通知插件', body: '选哪个？' })
 await settle()
-check('attention rings the desk', a.rings.at(-1)?.kind, 'approval')
-check('attention keeps its title', a.rings.at(-1)?.title, '等待审批 · 自研通知插件')
+check('attention rings the desk', a.rings.at(-1)?.kind, 'question')
+check('attention keeps its title', a.rings.at(-1)?.title, '等待回答 · 自研通知插件')
 
 // A second page reporting the same pending interaction must not ring twice.
 const beforeDuplicate = a.rings.length
-a.attention({ kind: 'approval', key: 'k1-other-page', sessionId: 'session-aaaa1111', title: '等待审批 · 自研通知插件', body: 'bash' })
+a.attention({ kind: 'question', key: 'q1-other-page', sessionId: 'session-aaaa1111', title: '等待回答 · 自研通知插件', body: '选哪个？' })
 await settle()
 check('duplicate attention is dropped', a.rings.length, beforeDuplicate)
+
+// Approvals come from the session log, so they ring with no page involved.
+const beforeApproval = a.rings.length
+sessionListener(session, { type: 'approval/asked', data: { id: 'a1', toolName: 'pwsh', reason: '需要写入工作区之外' } })
+await settle()
+check('approval rings the desk', a.rings.length, beforeApproval + 1)
+check('approval label', a.rings.at(-1)?.title, '等待审批 · 自研通知插件')
+check('approval body prefers the reason', a.rings.at(-1)?.body, '需要写入工作区之外')
+
+sessionListener(session, { type: 'approval/asked', data: { id: 'a1', toolName: 'pwsh' } })
+await settle()
+check('duplicate approval is dropped', a.rings.length, beforeApproval + 1)
+
+sessionListener({ ...session, id: 'session-bbbb2222', parentId: 'session-aaaa1111' }, { type: 'approval/asked', data: { id: 'a2', toolName: 'pwsh' } })
+await settle()
+check('subagent approval is silent', a.rings.length, beforeApproval + 1)
+
+// An approval must still be announced when the phone page is the one in front:
+// the in-app card may not be visible, and the turn stays blocked meanwhile.
+for (const page of [a]) page.close()
+await sleep(200)
+const awakePhone = await openPage('device-phone', true)
+await awakePhone.focus(true)
+await settle()
+sessionListener(session, { type: 'approval/asked', data: { id: 'a3', toolName: 'bash' } })
+await sleep(250)
+const pushedTrail = (await call('/api/notify-router/state')).trail
+check('approval pushes even with the phone awake', pushedTrail.some((entry) => entry.type === 'push-start' && entry.kind === 'approval'), true)
+await awakePhone.close()
+await settle()
 
 // A page that stops answering pings is dropped without any close frame, which
 // is what a frozen or silently disconnected tab looks like.
 const frozen = await openPage('device-frozen')
 await frozen.focus(true)
 await settle()
-check('frozen page is present', (await call('/api/notify-router/state')).devices.length, 2)
+check('frozen page is present', (await call('/api/notify-router/state')).devices.length, 1)
 frozen.ws._socket.pause()
 await sleep(16000)
-check('silent page is dropped by the heartbeat', (await call('/api/notify-router/state')).devices.length, 1)
+check('silent page is dropped by the heartbeat', (await call('/api/notify-router/state')).devices.length, 0)
 frozen.ws.terminate()
 
 // Leaving: focus lost long ago means nobody is at the desk.

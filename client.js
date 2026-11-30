@@ -404,16 +404,17 @@ window.__ModuleLoader__.load({
           if (subagents.has(id)) continue
           const status = [...ctx.uiSession.sessionStatus.getSnapshot()].find(([sid]) => sid === id)?.[1]
           const interaction = status?.pendingInteraction
-          const approval = interaction?.kind === 'approval'
-          const detail = approval
-            ? (interaction?.toolName ?? '等待审批')
-            : (interaction?.questions?.[0]?.question ?? '等待回答')
+          // Approvals arrive at the Host as `approval/asked` session events, so
+          // the Host announces them itself; reporting them here as well would
+          // ring twice.
+          if (interaction?.kind === 'approval') continue
+          const detail = interaction?.questions?.[0]?.question ?? '等待回答'
           send({
             type: 'attention',
-            kind: approval ? 'approval' : 'question',
+            kind: 'question',
             key,
             sessionId: id,
-            title: `${approval ? '等待审批' : '等待回答'} · ${titleOf(id)}`,
+            title: `等待回答 · ${titleOf(id)}`,
             body: truncate(detail, 180)
           })
         }
