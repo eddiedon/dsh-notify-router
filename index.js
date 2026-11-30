@@ -49,14 +49,7 @@ function clampMinutes(value, fallback) {
 
 export function apply(ctx, config) {
   const options = {
-    activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 15),
-    // A device only counts while it keeps reporting. A closed app (iOS
-    // suspends its timers, a desktop tab that was closed outright) stops
-    // reporting and therefore drops out of the election entirely, instead of
-    // holding the "active" seat for the whole window and swallowing the push.
-    presenceTtlMs: Number.isFinite(Number(config?.presenceTtlSeconds))
-      ? Math.max(1000, Number(config.presenceTtlSeconds) * 1000)
-      : 120000
+    activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 15)
   }
   /** Small ring of decisions, newest last, exposed through /state for the settings page. */
   const trail = []
@@ -126,9 +119,9 @@ export function apply(ctx, config) {
     try {
       if (event?.type !== 'turn/end') return
       if (elect().device !== null) return
-      // The phone itself is being used: it can see the session already.
+      // One window for everything: a phone focused within it is being used.
       const phoneAwake = [...devices.values()].some((entry) => entry.mobile
-        && entry.focused && now() - entry.lastSeenAt <= options.presenceTtlMs)
+        && entry.focused && now() - entry.lastFocusAt <= activeWindowMinutes * 60000)
       if (phoneAwake) return
       const sessionId = typeof session?.id === 'string' ? session.id : ''
       const key = `${sessionId}:${String(event.data?.turn ?? '')}`
@@ -166,12 +159,7 @@ export function apply(ctx, config) {
     const windowMs = activeWindowMinutes * 60000
     let bestId = null
     let best = null
-    let stale = false
     for (const [id, entry] of devices) {
-      if (at - entry.lastSeenAt > options.presenceTtlMs) {
-        stale = true
-        continue
-      }
       // A phone cannot show page notifications, so it never holds the desk
       // seat; it is always the push target instead.
       if (entry.mobile) continue
@@ -182,9 +170,7 @@ export function apply(ctx, config) {
         best = entry
       }
     }
-    if (best === null || best.lastFocusAt === 0) {
-      return { device: null, reason: stale ? 'stale' : 'no-device' }
-    }
+    if (best === null || best.lastFocusAt === 0) return { device: null, reason: 'no-device' }
     const idleMs = at - best.lastFocusAt
     if (idleMs > windowMs) return { device: null, reason: 'idle', idleMs }
     return {

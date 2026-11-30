@@ -276,9 +276,7 @@ window.__ModuleLoader__.load({
         const viewing = isViewing(sessionId)
         const verdict = await askGate()
         const active = verdict?.active === true
-        const nobodyAtDesk = verdict?.reason === 'idle'
-          || verdict?.reason === 'no-device'
-          || verdict?.reason === 'stale'
+        const nobodyAtDesk = verdict?.reason === 'idle' || verdict?.reason === 'no-device'
         recordDecision({ deviceId, sessionId, kind: title, focused, viewing, rang: active && !(focused && viewing) })
         if (!active) return
         if (focused && viewing) return
