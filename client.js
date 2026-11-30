@@ -86,6 +86,8 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       const deviceId = readDeviceId()
       const muted = readMuted()
+      /** Phones cannot show page notifications; they are only a push target. */
+      const isMobileDevice = typeof navigator !== 'undefined' && /iPhone|iPad|iPod/i.test(navigator.userAgent)
 
       /** The session currently shown in the main view, if any. */
       const currentSessionId = () => {
@@ -126,7 +128,7 @@ window.__ModuleLoader__.load({
         fetch(PRESENCE, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ deviceId, focused, visible })
+          body: JSON.stringify({ deviceId, focused, visible, mobile: isMobileDevice })
         }).catch(() => {})
       }
 
@@ -222,7 +224,7 @@ window.__ModuleLoader__.load({
         const response = await fetch('/api/notify-router/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(subscription.toJSON())
+          body: JSON.stringify({ ...subscription.toJSON(), mobile: isMobileDevice })
         })
         if (!response.ok) throw new Error(`subscribe ${String(response.status)}`)
         return await response.json()
@@ -278,10 +280,7 @@ window.__ModuleLoader__.load({
           || verdict?.reason === 'no-device'
           || verdict?.reason === 'stale'
         recordDecision({ deviceId, sessionId, kind: title, focused, viewing, rang: active && !(focused && viewing) })
-        if (!active) {
-          if (nobodyAtDesk) requestFallback(sessionId, title, body)
-          return
-        }
+        if (!active) return
         if (focused && viewing) return
         chime()
         if (focused) return

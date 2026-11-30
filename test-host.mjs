@@ -67,6 +67,13 @@ const staleVerdict = await gate('phone')
 check('silent device drops out', staleVerdict.body.active, false)
 check('silent device reason is stale', staleVerdict.body.reason, 'stale')
 
+// A phone never holds the desk seat: its page cannot show notifications.
+routes.clear()
+apply(ctx, { activeWindowMinutes: 5 })
+await call('/api/notify-router/presence', 'POST', { deviceId: 'ios', focused: true, visible: true, mobile: true })
+const phoneVerdict = await gate('ios')
+check('phone is never elected', phoneVerdict.body.active, false)
+
 for (const row of results) console.log(`${row.ok ? 'PASS' : 'FAIL'}  ${row.name}  (got ${JSON.stringify(row.actual)}, expected ${JSON.stringify(row.expected)})`)
 const failed = results.filter((row) => !row.ok).length
 console.log(failed === 0 ? 'ALL PASS' : `${failed} FAILED`)

@@ -98,7 +98,9 @@ export function apply(ctx, config) {
   /** Push one payload to every registered device, dropping dead subscriptions. */
   const pushAll = async (payload) => {
     const statuses = []
-    for (const subscription of [...store.subscriptions]) {
+    const mobile = store.subscriptions.filter((entry) => entry.mobile === true)
+    const targets = mobile.length > 0 ? mobile : store.subscriptions
+    for (const subscription of [...targets]) {
       try {
         const result = await sendPush(subscription, payload, store.vapid, subject)
         statuses.push(result.status)
@@ -124,6 +126,10 @@ export function apply(ctx, config) {
     try {
       if (event?.type !== 'turn/end') return
       if (elect().device !== null) return
+      // The phone itself is being used: it can see the session already.
+      const phoneAwake = [...devices.values()].some((entry) => entry.mobile
+        && entry.focused && now() - entry.lastSeenAt <= options.presenceTtlMs)
+      if (phoneAwake) return
       const sessionId = typeof session?.id === 'string' ? session.id : ''
       const key = `${sessionId}:${String(event.data?.turn ?? '')}`
       const at = now()
@@ -146,6 +152,7 @@ export function apply(ctx, config) {
     const entry = {
       focused,
       visible: payload.visible === true,
+      mobile: payload.mobile === true,
       lastFocusAt: focused ? at : (previous?.lastFocusAt ?? 0),
       lastFocusSeq: focused ? ++focusSequence : (previous?.lastFocusSeq ?? 0),
       lastSeenAt: at
@@ -165,6 +172,9 @@ export function apply(ctx, config) {
         stale = true
         continue
       }
+      // A phone cannot show page notifications, so it never holds the desk
+      // seat; it is always the push target instead.
+      if (entry.mobile) continue
       if (best === null
         || entry.lastFocusSeq > best.lastFocusSeq
         || (entry.lastFocusSeq === best.lastFocusSeq && entry.lastFocusAt > best.lastFocusAt)) {
@@ -297,10 +307,12 @@ export function apply(ctx, config) {
             store.subscriptions.push({
               endpoint: body.endpoint,
               keys: { p256dh: keys.p256dh, auth: keys.auth },
+              mobile: body.mobile === true,
               createdAt: new Date().toISOString()
             })
           } else {
             existing.keys = { p256dh: keys.p256dh, auth: keys.auth }
+            existing.mobile = body.mobile === true
           }
           saveStore()
           note('subscribe', { host: new URL(body.endpoint).host, total: store.subscriptions.length })
