@@ -136,8 +136,13 @@ export function apply(ctx, config) {
   /** Push one payload to every registered phone, dropping dead subscriptions. */
   const pushAll = async (payload) => {
     const statuses = []
-    const mobile = store.subscriptions.filter((entry) => entry.mobile === true)
-    const targets = mobile.length > 0 ? mobile : store.subscriptions
+    // Only a phone is a push target: a desktop page rings itself, so pushing to
+    // it would deliver the same reminder twice.
+    const targets = store.subscriptions.filter((entry) => entry.mobile === true)
+    if (targets.length === 0) {
+      note('push', { subscriptions: 0, statuses: [], reason: 'no-phone-subscription' })
+      return statuses
+    }
     for (const subscription of [...targets]) {
       try {
         const result = await sendPush(subscription, payload, store.vapid, subject)
@@ -526,6 +531,11 @@ export function apply(ctx, config) {
           if (body === null || typeof body.endpoint !== 'string'
             || typeof keys?.p256dh !== 'string' || typeof keys?.auth !== 'string') {
             return json({ ok: false, error: 'invalid subscription' }, 400)
+          }
+          // A desktop browser has a page that can ring, so a push subscription
+          // from it is refused at the source rather than stored and ignored.
+          if (body.mobile !== true) {
+            return json({ ok: false, error: 'desktop-subscription-not-supported' }, 400)
           }
           const existing = store.subscriptions.find((entry) => entry.endpoint === body.endpoint)
           if (existing === undefined) {

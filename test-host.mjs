@@ -174,6 +174,8 @@ await settle()
 check('approval rings the desk', a.rings.length, beforeApproval + 1)
 check('approval label', a.rings.at(-1)?.title, '等待审批 · 自研通知插件')
 check('approval body prefers the reason', a.rings.at(-1)?.body, '需要写入工作区之外')
+// Decide it at once so the reminder timer cannot add a ring to the counts below.
+sessionListener(session, { type: 'approval/decided', data: { id: 'a1', outcome: 'allowed-once' } })
 
 sessionListener(session, { type: 'approval/asked', data: { id: 'a1', toolName: 'pwsh' } })
 await settle()
@@ -182,7 +184,6 @@ check('duplicate approval is dropped', a.rings.length, beforeApproval + 1)
 sessionListener({ ...session, id: 'session-bbbb2222', parentId: 'session-aaaa1111' }, { type: 'approval/asked', data: { id: 'a2', toolName: 'pwsh' } })
 await settle()
 check('subagent approval is silent', a.rings.length, beforeApproval + 1)
-sessionListener(session, { type: 'approval/decided', data: { id: 'a1', outcome: 'allowed-once' } })
 
 // A phone page in the foreground is already showing the card, so an approval
 // waits instead of pushing a second copy of the same reminder.
@@ -237,6 +238,30 @@ await sleep(200)
 const idle = await call('/api/notify-router/state')
 check('every page gone', idle.devices.length, 0)
 check('no device reason', idle.election.reason, 'no-device')
+
+// A desktop page rings by itself, so its push subscription is refused instead
+// of being stored and used as a fallback later.
+const post = async (path, payload) => {
+  const route = routes.get(`${path}|POST`)
+  const response = await route.fetch(new Request(`http://localhost${path}`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    headers: { 'content-type': 'application/json' }
+  }))
+  return { status: response.status, body: await response.json() }
+}
+const desktopSub = await post('/api/notify-router/subscribe', {
+  endpoint: 'http://127.0.0.1:9/desktop',
+  keys: { p256dh: 'x', auth: 'y' },
+  mobile: false
+})
+check('desktop push subscription is refused', desktopSub.status, 400)
+const phoneSub = await post('/api/notify-router/subscribe', {
+  endpoint: 'http://127.0.0.1:9/phone',
+  keys: { p256dh: 'x', auth: 'y' },
+  mobile: true
+})
+check('phone push subscription is accepted', phoneSub.status, 200)
 
 // A blocking request that is still unanswered must be announced again: the
 // first card may never have reached the screen.

@@ -500,6 +500,12 @@ window.__ModuleLoader__.load({
           } catch {}
         }
         const enablePushNow = async () => {
+          // A desktop page already rings in place; registering a push target
+          // there would only create a fallback that fires twice.
+          if (!isMobileDevice) {
+            setPush('这台是桌面端，通知直接在页面里响，不需要推送')
+            return
+          }
           if (prepared === null) {
             setPush('还在准备，稍等再点')
             return
