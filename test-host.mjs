@@ -73,7 +73,7 @@ const openPage = (deviceId, mobile = false) => new Promise((resolve, reject) => 
   ws.once('open', () => resolve({
     ws,
     rings,
-    focus: (focused) => ws.send(JSON.stringify({ type: 'focus', focused, visible: true })),
+    focus: (focused, visible = true) => ws.send(JSON.stringify({ type: 'focus', focused, visible })),
     attention: (message) => ws.send(JSON.stringify({ type: 'attention', ...message })),
     close: () => ws.close()
   }))
@@ -195,6 +195,15 @@ await sleep(250)
 const awakeTrail = (await call('/api/notify-router/state')).trail
 check('approval waits while the phone is in front', awakeTrail.some((entry) => entry.type === 'skip' && entry.reason === 'phone-awake'), true)
 check('no push while the phone is in front', awakeTrail.some((entry) => entry.type === 'push-start'), false)
+
+// A card taking window focus makes the page report blur for a moment while it
+// stays on screen; that must not be read as the person leaving.
+await awakePhone.focus(false, true)
+await settle()
+sessionListener({ ...session, id: 'session-dddd4444' }, { type: 'approval/asked', data: { id: 'a4', toolName: 'bash' } })
+await sleep(250)
+const blurredTrail = (await call('/api/notify-router/state')).trail
+check('a visible phone survives a momentary blur', blurredTrail.filter((entry) => entry.type === 'push-start').length, 0)
 await awakePhone.close()
 await settle()
 

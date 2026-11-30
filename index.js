@@ -163,7 +163,10 @@ export function apply(ctx, config) {
     const windowMs = activeWindowMinutes * 60000
     for (const page of pages.values()) {
       if (!page.mobile) continue
-      if (page.focused && at - page.lastFocusAt <= windowMs) return true
+      // Visibility, not window focus: iOS drops document focus for a moment
+      // whenever an in-app card takes it, and a page that is visible is still
+      // the screen the person is looking at.
+      if (page.visible && at - page.lastVisibleAt <= windowMs) return true
     }
     return false
   }
@@ -316,6 +319,7 @@ export function apply(ctx, config) {
       focused: false,
       visible: false,
       lastFocusAt: 0,
+      lastVisibleAt: 0,
       lastFocusSeq: 0,
       lastSeenAt: now(),
       alive: true,
@@ -340,6 +344,7 @@ export function apply(ctx, config) {
         }
         page.focused = focused
         page.visible = message.visible === true
+        if (page.visible) page.lastVisibleAt = now()
         if (focused) page.lastFocusAt = now()
       } else if (message?.type === 'attention') {
         onAttention(page, message)
