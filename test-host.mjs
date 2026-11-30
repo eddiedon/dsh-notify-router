@@ -161,6 +161,12 @@ await settle()
 check('attention rings the desk', a.rings.at(-1)?.kind, 'approval')
 check('attention keeps its title', a.rings.at(-1)?.title, '等待审批 · 自研通知插件')
 
+// A second page reporting the same pending interaction must not ring twice.
+const beforeDuplicate = a.rings.length
+a.attention({ kind: 'approval', key: 'k1-other-page', sessionId: 'session-aaaa1111', title: '等待审批 · 自研通知插件', body: 'bash' })
+await settle()
+check('duplicate attention is dropped', a.rings.length, beforeDuplicate)
+
 // A page that stops answering pings is dropped without any close frame, which
 // is what a frozen or silently disconnected tab looks like.
 const frozen = await openPage('device-frozen')

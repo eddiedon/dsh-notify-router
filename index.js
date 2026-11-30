@@ -214,11 +214,11 @@ export function apply(ctx, config) {
       .map((block) => block.text)
       .join('')
   }
-  /** One reminder per event within a minute, however many pages reported it. */
-  const dedupe = (key) => {
+  /** One reminder per event within the window, however many pages reported it. */
+  const dedupe = (key, windowMs = 60000) => {
     const at = now()
     const previous = pushed.get(key)
-    if (previous !== undefined && at - previous < 60000) return true
+    if (previous !== undefined && at - previous < windowMs) return true
     pushed.set(key, at)
     if (pushed.size > 64) pushed.delete(pushed.keys().next().value)
     return false
@@ -270,15 +270,17 @@ export function apply(ctx, config) {
     const sessionId = typeof message.sessionId === 'string' ? message.sessionId : ''
     if (sessionId === '') return
     const kind = message.kind === 'approval' ? 'approval' : 'question'
-    const key = `${sessionId}:${kind}:${String(message.key ?? '')}`
-    if (dedupe(key)) return
+    // Two pages can see the same pending interaction a moment apart; the inner
+    // key is not stable across them, so a short window per session and kind is
+    // what actually collapses the duplicate.
+    if (dedupe(`${sessionId}:${kind}`, 5000)) return
     deliver({
       kind,
       title: typeof message.title === 'string' && message.title !== '' ? message.title : 'DSH',
       body: typeof message.body === 'string' ? message.body.slice(0, 180) : '',
       sessionId
     })
-    note('attention', { device: shortId(page.deviceId), kind, session: shortId(sessionId) })
+    note('attention', { device: shortId(page.deviceId), kind, session: shortId(sessionId), key: String(message.key ?? '') })
   }
 
   /** One open page: its socket, its focus facts, and its place in the election. */
@@ -311,6 +313,9 @@ export function apply(ctx, config) {
       if (message?.type === 'focus') {
         const focused = message.focused === true
         if (focused && !page.focused) page.lastFocusSeq = ++focusSequence
+        if (focused !== page.focused) {
+          note('focus', { device: shortId(deviceId), focused, open: pages.size })
+        }
         page.focused = focused
         page.visible = message.visible === true
         if (focused) page.lastFocusAt = now()
