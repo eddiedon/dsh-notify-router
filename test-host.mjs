@@ -193,7 +193,7 @@ await settle()
 sessionListener({ ...session, id: 'session-cccc3333' }, { type: 'approval/asked', data: { id: 'a3', toolName: 'bash' } })
 await sleep(250)
 const awakeTrail = (await call('/api/notify-router/state')).trail
-check('approval waits while the phone is in front', awakeTrail.some((entry) => entry.type === 'skip' && entry.reason === 'phone-awake'), true)
+check('approval waits while the phone is in front', awakeTrail.some((entry) => entry.type === 'skip' && entry.reason === 'phone-in-front'), true)
 check('no push while the phone is in front', awakeTrail.some((entry) => entry.type === 'push-start'), false)
 
 // A card taking window focus makes the page report blur for a moment while it
@@ -204,6 +204,15 @@ sessionListener({ ...session, id: 'session-dddd4444' }, { type: 'approval/asked'
 await sleep(250)
 const blurredTrail = (await call('/api/notify-router/state')).trail
 check('a visible phone survives a momentary blur', blurredTrail.filter((entry) => entry.type === 'push-start').length, 0)
+
+// The phone was the last screen in use and has just been left: the reminder
+// follows the person there instead of ringing a desktop that is only "recent".
+await awakePhone.focus(false, false)
+await settle()
+sessionListener({ ...session, id: 'session-eeee5555' }, { type: 'approval/asked', data: { id: 'a5', toolName: 'bash' } })
+await sleep(250)
+const leftTrail = (await call('/api/notify-router/state')).trail
+check('a just-left phone gets the push', leftTrail.some((entry) => entry.type === 'push-start' && entry.kind === 'approval'), true)
 await awakePhone.close()
 await settle()
 

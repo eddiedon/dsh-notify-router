@@ -82,6 +82,11 @@ export function apply(ctx, config) {
   const now = () => Date.now()
   /** Monotonic order of focus reports, so two reports in the same millisecond still rank. */
   let focusSequence = 0
+  /**
+   * When the phone page was last in the foreground. Kept outside the page
+   * records so it survives the socket closing when iOS suspends the app.
+   */
+  let lastMobileActivityAt = 0
 
   const subject = typeof config?.vapidSubject === 'string' && config.vapidSubject !== ''
     ? config.vapidSubject
@@ -158,14 +163,11 @@ export function apply(ctx, config) {
   }
 
   /** True while a phone page is itself in the foreground, so a push would be noise. */
-  function phoneAwake() {
+  function phoneInFront() {
     const at = now()
     const windowMs = activeWindowMinutes * 60000
     for (const page of pages.values()) {
       if (!page.mobile) continue
-      // Visibility, not window focus: iOS drops document focus for a moment
-      // whenever an in-app card takes it, and a page that is visible is still
-      // the screen the person is looking at.
       if (page.visible && at - page.lastVisibleAt <= windowMs) return true
     }
     return false
@@ -177,8 +179,25 @@ export function apply(ctx, config) {
    */
   function deliver(payload) {
     const verdict = elect()
+    const desk = verdict.device === null ? null : pages.get(verdict.device)
+    const deskAt = desk === undefined || desk === null ? 0 : desk.lastFocusAt
+
+    // A phone page in the foreground is the screen being looked at, so nothing
+    // else needs to ring: the card or the reply is already in front of them.
+    if (phoneInFront()) {
+      note('skip', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'phone-in-front' })
+      return 'skip'
+    }
+    // The phone was in front more recently than any desktop page was focused:
+    // the person is holding it, so follow them there instead of ringing a desk
+    // they already walked away from.
+    if (lastMobileActivityAt > deskAt) {
+      note('push-start', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'phone-newer' })
+      void pushAll({ title: payload.title, body: payload.body, sessionId: payload.sessionId })
+      return 'push'
+    }
     if (verdict.device !== null) {
-      const page = pages.get(verdict.device)
+      const page = desk
       if (page !== undefined && page.socket.readyState === WebSocket.OPEN) {
         try {
           page.socket.send(JSON.stringify({ type: 'ring', ...payload, sentAt: now() }))
@@ -193,12 +212,6 @@ export function apply(ctx, config) {
           note('ring-error', { message: String(error) })
         }
       }
-    }
-    // A phone page in the foreground is being looked at, so its card is already
-    // in front of the person; pushing there would be the same reminder twice.
-    if (phoneAwake()) {
-      note('skip', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'phone-awake' })
-      return 'skip'
     }
     note('push-start', { kind: payload.kind, session: shortId(payload.sessionId), reason: verdict.reason })
     void pushAll({ title: payload.title, body: payload.body, sessionId: payload.sessionId })
@@ -346,6 +359,7 @@ export function apply(ctx, config) {
         page.visible = message.visible === true
         if (page.visible) page.lastVisibleAt = now()
         if (focused) page.lastFocusAt = now()
+        if (page.mobile && (focused || page.visible)) lastMobileActivityAt = now()
       } else if (message?.type === 'attention') {
         onAttention(page, message)
       }
