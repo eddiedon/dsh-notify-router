@@ -27,13 +27,17 @@ Then open Settings -> 通知路由 / Notification router.
 ## How a reminder is decided
 
 1. The Host sees `turn/end` on a non-subagent session, reads the reason (`error` becomes 出错, everything else 回复完成), and takes the last assistant text for the body.
-2. If a page is elected, the Host sends it `{type:'ring', …}`. If the page decides it is showing that very session, it stays quiet; otherwise it plays the tone and, when the window is in the background, raises a system notification.
-3. If no page is elected and no phone page is in the foreground, the Host pushes the phone.
+2. The Host compares activity, not just focus: a desktop page's focus event and a phone page being visible are both "the person is here". Whoever was active most recently gets the reminder.
+3. A phone page in the foreground is the screen being looked at, so the Host neither rings nor pushes — the card or the reply is already in front of the person.
+4. Otherwise the elected desktop page receives `{type:'ring', …}`; with no desktop page, or a phone that was active more recently than any desktop focus, the Host pushes the phone.
 
-Approval and question requests work the same way: the page that observes the pending interaction sends `{type:'attention', …}` and the Host decides who rings.
+Approval and question requests are blocking: they stop the turn until someone acts, so a page that is merely in front still rings (`kind` is `approval` or `question`). An approval that stays unanswered for 45 seconds is announced a second time, forced through even when a page looks like it is in front — a card that failed to render must not leave the turn stuck. Approvals come from the `approval/asked` session event, so they reach the phone even with no page open; questions are reported by the page that sees them.
+
+The decision trail is written to `notify-router.log` next to the profile state file, so diagnosis never depends on how the host's stdout was captured.
 
 ## Limitations
 
 - A browser that keeps a window focused on an unattended machine (for example over remote desktop) is indistinguishable from a person sitting there.
 - iOS suspends the page socket in the background, so the phone never holds the desk seat; it is only the push target.
+- A phone left open on a desk counts as "active", which can mask a desktop that is actually in use.
 - Mute lists are stored per browser.
