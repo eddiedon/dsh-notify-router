@@ -151,6 +151,7 @@ export function apply(ctx, config) {
     }
     return {
       device: bestId,
+      deviceId: best.deviceId,
       reason: best.focused ? 'focused' : 'recent',
       focused: best.focused,
       idleMs: at - best.lastFocusAt

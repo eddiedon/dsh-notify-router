@@ -528,7 +528,9 @@ window.__ModuleLoader__.load({
         }
         const verdictText = state?.election === undefined || state.election === null
           ? '读取中…'
-          : (state.election.device === null ? `没有设备在场（${state.election.reason ?? '未知'}）` : `交给 ${String(state.election.device).slice(0, 8)}…（${state.election.reason ?? '未知'}）`)
+          : (state.election.device === null
+              ? `没有设备在场（${state.election.reason ?? '未知'}）`
+              : `交给 ${String(state.election.deviceId ?? state.election.device).slice(0, 8)}…（${state.election.reason ?? '未知'}）`)
         return React.createElement('div', { style: { display: 'grid', gap: '12px', padding: '16px' } },
           React.createElement('div', { style: { opacity: 0.8 } }, '宿主每五秒 ping 一次这条连接，连续两次没有回应就判定设备已离开；在场的那台会直接收到提醒，不在场时改推手机。'),
           row('本机设备', deviceId),
