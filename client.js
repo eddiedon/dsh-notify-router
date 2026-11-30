@@ -236,7 +236,15 @@ window.__ModuleLoader__.load({
           return
         }
         socket = next
+        // A connection attempt that neither opens nor fails would leave the
+        // reconnect loop stuck on `connecting`; give it ten seconds and retry.
+        const attemptTimer = setTimeout(() => {
+          if (next.readyState === 0) {
+            try { next.close() } catch {}
+          }
+        }, 10000)
         next.addEventListener('open', () => {
+          clearTimeout(attemptTimer)
           connecting = false
           reconnectDelay = 1000
           setStatus('已连接')
@@ -252,6 +260,7 @@ window.__ModuleLoader__.load({
           if (message?.type === 'ring') void handleRing(message)
         })
         next.addEventListener('close', () => {
+          clearTimeout(attemptTimer)
           connecting = false
           if (socket === next) socket = null
           setStatus('重连中')
