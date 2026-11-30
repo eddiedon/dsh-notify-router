@@ -117,15 +117,37 @@ export function apply(ctx, config) {
    * reachable even when every page is closed.
    */
   const pushed = new Map()
+  /** sessionId -> the text of its latest assistant message, for the push body. */
+  const lastText = new Map()
+  const assistantTextOf = (data) => {
+    if (data === null || data === undefined) return ''
+    const blocks = data.blocks ?? data.content ?? data.message?.content ?? data.message?.blocks
+    if (typeof blocks === 'string') return blocks
+    if (!Array.isArray(blocks)) return ''
+    return blocks
+      .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+      .map((block) => block.text)
+      .join('')
+  }
   ctx.on('session/event', (session, event) => {
     try {
+      const eventSession = typeof session?.id === 'string' ? session.id : ''
+      if (event?.type === 'turn/start') {
+        lastText.delete(eventSession)
+        return
+      }
+      if (event?.type === 'assistant/message') {
+        const text = assistantTextOf(event.data)
+        if (text !== '') lastText.set(eventSession, text)
+        return
+      }
       if (event?.type !== 'turn/end') return
       if (elect().device !== null) return
       // One window for everything: a phone focused within it is being used.
       const phoneAwake = [...devices].some(([id, entry]) => entry.mobile && live.has(id)
         && entry.focused && now() - entry.lastFocusAt <= activeWindowMinutes * 60000)
       if (phoneAwake) return
-      const sessionId = typeof session?.id === 'string' ? session.id : ''
+      const sessionId = eventSession
       const key = `${sessionId}:${String(event.data?.turn ?? '')}`
       const at = now()
       const previous = pushed.get(key)
@@ -134,7 +156,10 @@ export function apply(ctx, config) {
       if (pushed.size > 64) pushed.delete(pushed.keys().next().value)
       const title = typeof session?.title === 'string' && session.title !== '' ? session.title : sessionId
       note('host-push', { session: sessionId.slice(0, 8) })
-      void pushAll({ title: `回复完成 · ${title}`, body: '', sessionId })
+      const text = lastText.get(sessionId) ?? ''
+      lastText.delete(sessionId)
+      const body = text.replace(/\s+/g, ' ').trim()
+      void pushAll({ title: `回复完成 · ${title}`, body: body.length > 180 ? `${body.slice(0, 179)}…` : body, sessionId })
     } catch (error) {
       note('host-push-error', { message: String(error) })
     }
@@ -399,4 +424,3 @@ export function apply(ctx, config) {
     }
   }, 'notify-router: routes')
 }
-
