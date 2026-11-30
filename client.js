@@ -122,19 +122,28 @@ window.__ModuleLoader__.load({
         } catch {}
       }
 
-      const report = () => {
+      // `beacon` survives the page being suspended right after the call, which
+      // is exactly what happens when an iOS web app is sent to the background.
+      const report = (beacon = false) => {
         const focused = typeof document !== 'undefined' && document.hasFocus()
         const visible = typeof document !== 'undefined' && document.visibilityState === 'visible'
+        const body = JSON.stringify({ deviceId, focused, visible, mobile: isMobileDevice })
+        if (beacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+          try {
+            navigator.sendBeacon(PRESENCE, new Blob([body], { type: 'application/json' }))
+            return
+          } catch {}
+        }
         fetch(PRESENCE, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ deviceId, focused, visible, mobile: isMobileDevice })
+          body
         }).catch(() => {})
       }
 
       const onFocus = () => report()
-      const onBlur = () => report()
-      const onVisibility = () => report()
+      const onBlur = () => report(true)
+      const onVisibility = () => report(document.visibilityState === 'hidden')
       if (typeof window !== 'undefined') {
         window.addEventListener('focus', onFocus)
         window.addEventListener('blur', onBlur)
