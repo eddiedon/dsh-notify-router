@@ -62,6 +62,8 @@ export function apply(ctx, config) {
   /** deviceId -> { focused, visible, lastFocusAt, lastSeenAt } */
   const devices = new Map()
   const now = () => Date.now()
+  /** Monotonic order of focus reports, so two reports in the same millisecond still rank. */
+  let focusSequence = 0
 
   const subject = typeof config?.vapidSubject === 'string' && config.vapidSubject !== ''
     ? config.vapidSubject
@@ -113,6 +115,7 @@ export function apply(ctx, config) {
       focused,
       visible: payload.visible === true,
       lastFocusAt: focused ? at : (previous?.lastFocusAt ?? 0),
+      lastFocusSeq: focused ? ++focusSequence : (previous?.lastFocusSeq ?? 0),
       lastSeenAt: at
     }
     devices.set(deviceId, entry)
@@ -125,7 +128,9 @@ export function apply(ctx, config) {
     let bestId = null
     let best = null
     for (const [id, entry] of devices) {
-      if (best === null || entry.lastFocusAt > best.lastFocusAt) {
+      if (best === null
+        || entry.lastFocusSeq > best.lastFocusSeq
+        || (entry.lastFocusSeq === best.lastFocusSeq && entry.lastFocusAt > best.lastFocusAt)) {
         bestId = id
         best = entry
       }

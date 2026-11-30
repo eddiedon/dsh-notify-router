@@ -33,6 +33,11 @@ window.__ModuleLoader__.load({
       } catch {}
     }
 
+    function truncate(text, max) {
+      const collapsed = String(text).replace(/\s+/g, ' ').trim()
+      return collapsed.length <= max ? collapsed : `${collapsed.slice(0, max - 1)}…`
+    }
+
     function readDeviceId() {
       try {
         const existing = localStorage.getItem(STORAGE_KEY)
@@ -93,6 +98,17 @@ window.__ModuleLoader__.load({
           }
         } catch {}
         return null
+      }
+
+      /** Display title of one session, falling back to its id. */
+      const titleOf = (sessionId) => {
+        try {
+          const snapshot = ctx.sessions.list.getSnapshot()
+          const summary = snapshot?.byId?.[sessionId]
+          return summary?.title || summary?.name || sessionId
+        } catch {
+          return sessionId
+        }
       }
 
       /** Unconditional test: sound plus system notification, ignoring election and focus. */
@@ -314,11 +330,21 @@ window.__ModuleLoader__.load({
           conversation.activate('chat')
           const chat = conversation.target('chat').getSnapshot()
           let maxTurnErrorSeq = 0
+          let finalText = ''
           for (const node of chat.nodes.values()) {
-            if (node.kind === 'turn-error' && node.data.seq > maxTurnErrorSeq) maxTurnErrorSeq = node.data.seq
+            if (node.kind === 'turn-error' && node.data.seq > maxTurnErrorSeq) {
+              maxTurnErrorSeq = node.data.seq
+            } else if (node.kind === 'assistant-step') {
+              const text = node.data.blocks
+                .filter((block) => block.kind === 'text')
+                .map((block) => block.text)
+                .join('')
+              if (text.length > 0) finalText = text
+            }
           }
           return {
             maxTurnErrorSeq,
+            finalText,
             lastAgentError: binding.session.getSnapshot().lastAgentError ?? null
           }
         } catch {
@@ -346,7 +372,9 @@ window.__ModuleLoader__.load({
               && (detail.maxTurnErrorSeq > baseline.maxTurnErrorSeq
                 || (detail.lastAgentError !== null && detail.lastAgentError !== baseline.lastAgentError))
             const label = failed ? '出错' : '回复完成'
-            void notify(summary.id, label, summary.title || summary.name || label)
+            const sessionTitle = summary.title || summary.name || summary.id
+            const body = detail?.finalText ? truncate(detail.finalText, 180) : sessionTitle
+            void notify(summary.id, `${label} · ${sessionTitle}`, body)
           } else if (was !== true && running) {
             runs.set(summary.id, readDetail(summary.id) ?? { maxTurnErrorSeq: 0, lastAgentError: null })
           }
@@ -383,7 +411,7 @@ window.__ModuleLoader__.load({
           const body = approval
             ? (interaction?.toolName ?? '等待审批')
             : (interaction?.questions?.[0]?.question ?? '等待回答')
-          void notify(id, approval ? '等待审批' : '等待回答', body)
+          void notify(id, `${approval ? '等待审批' : '等待回答'} · ${titleOf(id)}`, truncate(body, 180))
         }
         previousPending = next
       }
