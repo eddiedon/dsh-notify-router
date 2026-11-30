@@ -64,7 +64,13 @@ function shortId(value) {
 
 export function apply(ctx, config) {
   const options = {
-    activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 15)
+    activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 15),
+    /**
+     * A blocking request still unanswered after this long is announced a second
+     * time, pushed even if a page looks like it is in front: a card that failed
+     * to render must not leave the turn silently stuck.
+     */
+    remindAfterMs: Number.isFinite(Number(config?.remindAfterMs)) ? Number(config.remindAfterMs) : 45000
   }
   /** Small ring of decisions, newest last, exposed through /state for the settings page. */
   const trail = []
@@ -101,6 +107,8 @@ export function apply(ctx, config) {
    * records so it survives the socket closing when iOS suspends the app.
    */
   let lastMobileActivityAt = 0
+  /** Approvals asked and not yet decided, with the payload used to announce them. */
+  const pendingApprovals = new Map()
 
   const subject = typeof config?.vapidSubject === 'string' && config.vapidSubject !== ''
     ? config.vapidSubject
@@ -191,14 +199,14 @@ export function apply(ctx, config) {
    * Single decision point: ring the elected page over its socket, otherwise
    * push the phone. Returns how the event was delivered, for the log.
    */
-  function deliver(payload) {
+  function deliver(payload, options = {}) {
     const verdict = elect()
     const desk = verdict.device === null ? null : pages.get(verdict.device)
     const deskAt = desk === undefined || desk === null ? 0 : desk.lastFocusAt
 
     // A phone page in the foreground is the screen being looked at, so nothing
     // else needs to ring: the card or the reply is already in front of them.
-    if (phoneInFront()) {
+    if (phoneInFront() && options.force !== true) {
       note('skip', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'phone-in-front' })
       return 'skip'
     }
@@ -280,12 +288,20 @@ export function apply(ctx, config) {
         const tool = String(event.data?.toolName ?? '')
         const reason = String(event.data?.reason ?? '')
         const body = (reason !== '' ? reason : tool).replace(/\s+/g, ' ').trim()
-        deliver({
+        const payload = {
           kind: 'approval',
           title: `等待审批 · ${title}`,
           body: body.length > 180 ? `${body.slice(0, 179)}…` : body,
           sessionId
-        })
+        }
+        const approvalId = String(event.data?.id ?? '')
+        if (approvalId !== '') pendingApprovals.set(approvalId, { at: now(), payload, sessionTitle: title, reminded: false })
+        deliver(payload)
+        return
+      }
+      // The decision closes the wait, so the reminder timer stops following it.
+      if (event?.type === 'approval/decided') {
+        pendingApprovals.delete(String(event.data?.id ?? ''))
         return
       }
       if (event?.type !== 'turn/end') return
@@ -408,6 +424,22 @@ export function apply(ctx, config) {
     }
   }, HEARTBEAT_MS)
   heartbeat.unref?.()
+
+  const reminderPeriod = Math.max(250, Math.min(5000, Math.floor(options.remindAfterMs / 2) || 5000))
+  const reminder = setInterval(() => {
+    const at = now()
+    for (const [id, entry] of pendingApprovals) {
+      if (at - entry.at > 10 * 60000) {
+        pendingApprovals.delete(id)
+        continue
+      }
+      if (entry.reminded || at - entry.at < options.remindAfterMs) continue
+      entry.reminded = true
+      note('remind', { session: shortId(entry.payload.sessionId) })
+      deliver({ ...entry.payload, title: `仍在等待审批 · ${entry.sessionTitle}` }, { force: true })
+    }
+  }, reminderPeriod)
+  reminder.unref?.()
 
   ctx.effect(() => {
     const disposers = [
@@ -545,6 +577,7 @@ export function apply(ctx, config) {
       }
       pages.clear()
       clearInterval(heartbeat)
+      clearInterval(reminder)
       wss.close()
     }
   }, 'notify-router: routes and socket')

@@ -48,7 +48,7 @@ const ctx = {
   }
 }
 
-apply(ctx, { activeWindowMinutes: 1 })
+apply(ctx, { activeWindowMinutes: 1, remindAfterMs: 250 })
 
 const server = createServer()
 server.on('upgrade', (request, socket, head) => {
@@ -182,6 +182,7 @@ check('duplicate approval is dropped', a.rings.length, beforeApproval + 1)
 sessionListener({ ...session, id: 'session-bbbb2222', parentId: 'session-aaaa1111' }, { type: 'approval/asked', data: { id: 'a2', toolName: 'pwsh' } })
 await settle()
 check('subagent approval is silent', a.rings.length, beforeApproval + 1)
+sessionListener(session, { type: 'approval/decided', data: { id: 'a1', outcome: 'allowed-once' } })
 
 // A phone page in the foreground is already showing the card, so an approval
 // waits instead of pushing a second copy of the same reminder.
@@ -195,6 +196,7 @@ await sleep(250)
 const awakeTrail = (await call('/api/notify-router/state')).trail
 check('approval waits while the phone is in front', awakeTrail.some((entry) => entry.type === 'skip' && entry.reason === 'phone-in-front'), true)
 check('no push while the phone is in front', awakeTrail.some((entry) => entry.type === 'push-start'), false)
+sessionListener({ ...session, id: 'session-cccc3333' }, { type: 'approval/decided', data: { id: 'a3', outcome: 'allowed-once' } })
 
 // A card taking window focus makes the page report blur for a moment while it
 // stays on screen; that must not be read as the person leaving.
@@ -204,6 +206,7 @@ sessionListener({ ...session, id: 'session-dddd4444' }, { type: 'approval/asked'
 await sleep(250)
 const blurredTrail = (await call('/api/notify-router/state')).trail
 check('a visible phone survives a momentary blur', blurredTrail.filter((entry) => entry.type === 'push-start').length, 0)
+sessionListener({ ...session, id: 'session-dddd4444' }, { type: 'approval/decided', data: { id: 'a4', outcome: 'allowed-once' } })
 
 // The phone was the last screen in use and has just been left: the reminder
 // follows the person there instead of ringing a desktop that is only "recent".
@@ -213,6 +216,7 @@ sessionListener({ ...session, id: 'session-eeee5555' }, { type: 'approval/asked'
 await sleep(250)
 const leftTrail = (await call('/api/notify-router/state')).trail
 check('a just-left phone gets the push', leftTrail.some((entry) => entry.type === 'push-start' && entry.kind === 'approval'), true)
+sessionListener({ ...session, id: 'session-eeee5555' }, { type: 'approval/decided', data: { id: 'a5', outcome: 'allowed-once' } })
 await awakePhone.close()
 await settle()
 
@@ -233,6 +237,21 @@ await sleep(200)
 const idle = await call('/api/notify-router/state')
 check('every page gone', idle.devices.length, 0)
 check('no device reason', idle.election.reason, 'no-device')
+
+// A blocking request that is still unanswered must be announced again: the
+// first card may never have reached the screen.
+const reminderPage = await openPage('device-remind')
+await reminderPage.focus(true)
+await settle()
+sessionListener({ ...session, id: 'session-ffff6666' }, { type: 'approval/asked', data: { id: 'r1', toolName: 'bash' } })
+await settle()
+const firstRing = reminderPage.rings.length
+await sleep(600)
+check('unanswered approval is announced again', reminderPage.rings.length > firstRing, true)
+check('the second reminder says it is still waiting', (reminderPage.rings.at(-1)?.title ?? '').startsWith('仍在等待审批'), true)
+sessionListener({ ...session, id: 'session-ffff6666' }, { type: 'approval/decided', data: { id: 'r1', outcome: 'allowed-once' } })
+await reminderPage.close()
+await settle()
 
 for (const row of results) {
   console.log(`${row.ok ? 'PASS' : 'FAIL'}  ${row.name}  (got ${JSON.stringify(row.actual)}, expected ${JSON.stringify(row.expected)})`)
