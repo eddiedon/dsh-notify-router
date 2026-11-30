@@ -167,6 +167,9 @@ export function apply(ctx, config) {
       if (entry.mobile) continue
       // No open page means nobody can ring there, however recently it focused.
       if (!live.has(id)) continue
+      // A live page that still holds focus counts as "at the desk" without any
+      // decay; the window only applies once focus has moved elsewhere.
+      if (!entry.focused && at - entry.lastFocusAt > windowMs) continue
       if (best === null
         || entry.lastFocusSeq > best.lastFocusSeq
         || (entry.lastFocusSeq === best.lastFocusSeq && entry.lastFocusAt > best.lastFocusAt)) {
@@ -174,7 +177,7 @@ export function apply(ctx, config) {
         best = entry
       }
     }
-    if (best === null || best.lastFocusAt === 0) return { device: null, reason: 'no-device' }
+    if (best === null) return { device: null, reason: devices.size === 0 ? 'no-device' : 'idle' }
     const idleMs = at - best.lastFocusAt
     if (idleMs > windowMs) return { device: null, reason: 'idle', idleMs }
     return {
