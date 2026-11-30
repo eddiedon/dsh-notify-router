@@ -134,7 +134,7 @@ export function apply(ctx, config) {
       if (pushed.size > 64) pushed.delete(pushed.keys().next().value)
       const title = typeof session?.title === 'string' && session.title !== '' ? session.title : sessionId
       note('host-push', { session: sessionId.slice(0, 8) })
-      void pushAll({ title: `回复完成 · ${title}`, body: title, sessionId })
+      void pushAll({ title: `回复完成 · ${title}`, body: '', sessionId })
     } catch (error) {
       note('host-push-error', { message: String(error) })
     }
@@ -396,3 +396,4 @@ export function apply(ctx, config) {
     }
   }, 'notify-router: routes')
 }
+
