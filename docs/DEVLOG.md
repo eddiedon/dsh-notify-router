@@ -27,7 +27,7 @@ DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网
 | `client.js` | 浏览器半：连接与重连、焦点/可见性上报、收到 ring 后发声与弹通知、设置页“通知路由”面板 |
 | `push.js` | VAPID（RFC 8292）+ aes128gcm（RFC 8291），只用 `node:crypto`，无第三方依赖 |
 | `sw.js` | Service Worker：收推送 → `showNotification`；点击 → 聚焦或打开 `/?dshSession=<id>` |
-| `cordis.patch.yml` | 往 profile 里插一行插件，配置 `activeWindowMinutes` / `vapidSubject` / `remindAfterMs` |
+| `cordis.patch.yml` | 往 profile 里插一行插件，配置 `activeWindowMinutes`（默认 5）/ `vapidSubject`；`remindAfterMs`（审批二次催办，默认 45 秒）是代码默认值，需要时也在这里覆盖 |
 | `test-host.mjs` | 真实 HTTP + 真实 `ws` 客户端跑宿主全链路 |
 | `test-client.mjs` | 假 WebSocket / 假 DOM 跑浏览器半 |
 | `test-push.mjs` | 加密与 VAPID 自检 |
@@ -39,11 +39,11 @@ DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网
 **页面 → 宿主**
 
 - `{type:'focus', focused:boolean, visible:boolean}` — 连上时立刻发一次，之后在 focus/blur/visibilitychange 时发
-- `{type:'attention', kind:'question', key, sessionId, title, body}` — 页面上报了“等待回答”（审批不走这条，见下）
+- `{type:'attention', kind:'approval'|'question', key, sessionId, body}` — 页面上报了“等待审批 / 等待回答”。不带标题：宿主只定事件标签，会话名由显示它的页面补（见下）。宿主收到后用 `ctx.sessions.get(sessionId).header.origin` 复核，子代理会话的一律丢弃
 
 **宿主 → 页面**
 
-- `{type:'ring', kind:'done'|'error'|'approval'|'question', title, body, sessionId, sentAt}`
+- `{type:'ring', kind:'done'|'error'|'approval'|'question', title, body, sessionId, sentAt}` — `title` 只是事件标签（回复完成 / 回复截断 / 出错 / 等待审批 / 等待回答），页面收到后用会话列表里的显示标题拼成「标签 · 会话名」；列表里没有的会话只显示标签，不露原始 ID
 
 **HTTP 路由**（都在 `/api/notify-router/` 前缀下，除 `sw.js` 外都要登录）
 
@@ -68,13 +68,13 @@ DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网
 3. 否则若存在被选中的桌面页面 → 沿它的连接发 `ring`。
 4. 否则 → 推手机。
 
-“被选中的桌面页面”= 最近的焦点序列里，仍然聚焦、或失焦未超过 `activeWindowMinutes`（默认 15 分钟）的那台。手机页面永远不参加这个选举。
+“被选中的桌面页面”= 最近的焦点序列里，仍然聚焦、或失焦未超过 `activeWindowMinutes`（默认 5 分钟）的那台。手机页面永远不参加这个选举。
 
 **阻塞事件的例外**：`kind` 为 `approval`/`question` 时，页面即使正看着该会话也照样响（非阻塞的 `done`/`error` 才遵守“正在看就静默”）。理由：审批会卡住整个回合。**审批 45 秒仍未决会在页面上再叫一次**（`remindAfterMs`，测试里可调小）；这一次强制推送，绕过第 1 条。前提是审批有对应的 `approval/decided` 或超时清除。
 
 **事件来源**：审批来自会话事件 `approval/asked` / `approval/decided`，所以页面全关也能发现；等待回答没有对应的会话事件，只能由看到它的页面 `attention` 上报。
 
-**静默项**：子代理会话（`parentId` 或 `origin==='subagent'`）、`aborted` / `blocked` / `forked` 的回合、同一 `会话+轮次` 60 秒内重复、同一 `会话+approval` 5 秒内重复。
+**静默项**：子代理会话（只认 `session.header.origin === 'subagent'`）、`aborted` / `blocked` / `forked` 的回合、同一 `会话+轮次` 60 秒内重复、同一 `会话+approval` 5 秒内重复。子代理检查放在 `session/event` 处理器的最顶部，它的任何事件都不进提醒逻辑；页面 `attention` 上报路径在宿主侧也用同一判法复核一遍。`max-tokens` 回合不静默，但标签是「回复截断」而不是「回复完成」。
 
 ## 七、踩过的坑（别重犯）
 
@@ -91,6 +91,8 @@ DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网
 **推送只给手机。** 桌面页面自己能响，给它注册推送只会在手机订阅失效后变成“同一件事推两遍”。现在客户端按钮拦一层、宿主 `subscribe` 再拦一层（`mobile !== true` → 400），分发时也只认 `mobile === true`。
 
 **页面连接会卡在“正在连接”。** 一个既不 open 也不 close 的尝试会让重连循环停摆，现在有 10 秒超时强制放弃重试。
+
+**子代理过滤曾经完全失效，而测试是绿的（2026-12-01）。** DSH 传给 `session/event` 回调的是 `Session` 类实例，顶层只有 `id` 和 `header`；父会话在 `header.parentSession`，来源在 `header.origin`。早期代码读的是顶层 `session.parentId` / `session.origin`，永远是 `undefined`，于是每个子代理完成都响。测试当时伪造的会话也把 `parentId` 放顶层，和实现共享同一个错误假设，所以全绿。现在两侧都只认 `origin === 'subagent'`——`parentSession` 存在不等于子代理（side 会话、历史普通 fork 也带它，DSH 文档也明说要用 `origin` 区分），用它会误伤 side 会话。顺手修掉的连带问题：`shortId` 取前 8 字符而会话 ID 固定以 `session-` 开头（恰好 8 字符），日志里所有会话都显示成 `session-`，分不出父子，现在先去掉前缀再截；`Session` 也没有 `title`，宿主读到的永远是 `undefined`，通知标题曾回退成原始 ID，现在宿主只发事件标签，页面用会话列表的显示标题拼。
 
 ## 八、被否决的方案（别重提）
 
@@ -120,9 +122,9 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 
 ## 十、测试覆盖
 
-`test-host.mjs` 用真实 http 服务器 + 真实 `ws` 客户端，覆盖：两页面连上、焦点者被选中、ring 只到选中者、关页立刻出表、出错标签、中止静默、子代理静默、重复投递去重、手机不占席位、问题上报、审批（含重复与子代理）、手机在前台时静默、可见但瞬时失焦不算离开、刚离开的手机收到推送、订阅拦截、以及**冻结页面被心跳剔除**（用暂停读取模拟，约 12 秒）。
+`test-host.mjs` 用真实 http 服务器 + 真实 `ws` 客户端，覆盖：两页面连上、焦点者被选中、ring 只到选中者、关页立刻出表、出错标签、中止静默、子代理静默（会话按真实结构伪造：`header.origin`）、side 会话照常响、`max-tokens` 标成「回复截断」、日志去掉 `session-` 前缀能区分会话、重复投递去重、手机不占席位、问题上报、页面替子代理上报被宿主复核拦下、审批（含重复与子代理）、手机在前台时静默、可见但瞬时失焦不算离开、刚离开的手机收到推送、订阅拦截、以及**冻结页面被心跳剔除**（用暂停读取模拟，约 12 秒）。
 
-`test-client.mjs` 覆盖：连接与 deviceId、连上即上报焦点、看着会话时静默、审批即使看着也响、失焦时通知+音频、音频被拦如实上报 `suspended`、断线重连。
+`test-client.mjs` 覆盖：连接与 deviceId、连上即上报焦点、看着会话时静默、审批即使看着也响、失焦时通知+音频、通知标题由页面拼会话名（列表里没有的会话只显示标签）、音频被拦如实上报 `suspended`、页面不上报子代理的待处理交互但照常上报 side 会话、断线重连。
 
 ## 十一、已知限制
 
@@ -138,3 +140,15 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 2. 设置页把每条设备和订阅标出可读来源（UA 摘要），现在只有随机 deviceId。
 3. 若将来需要，给 iPad 加 `maxTouchPoints` 判据归入手机档。
 4. `package.json` 仍是 `private: true`，尚未发布 npm。
+
+## 十三、改动记录
+
+### 2026-12-01 子代理误提醒修复
+
+用户反馈“subagent 的都在提醒”。根因见第七节新增的坑：宿主侧子代理过滤读错字段位置，从未生效。本次改动：
+
+- `index.js`：子代理判法改为 `session.header.origin === 'subagent'`，检查提到 `session/event` 处理器顶部；`onAttention` 用 `ctx.sessions.get(id).header.origin` 复核（`inject` 增加 `sessions`）；`shortId` 去掉 `session-` 前缀；通知标题只发事件标签，`max-tokens` 回合标「回复截断」；默认活动窗口 15 → 5 分钟。
+- `client.js`：ring 标题用 `titleOf` 拼会话名；子代理过滤改认 `origin`；`attention` 不再带 `title`；设置页 ping 文案改“四秒”。
+- 测试：`test-host.mjs` 会话按真实 `Session` 结构伪造，新增 side 会话、max-tokens、日志可区分、attention 子代理复核四组用例；`test-client.mjs` 新增标题拼接、未知会话只显示标签、attention 过滤三组用例。
+- `cordis.patch.yml` 默认窗口改 5。
+- 未改：审批 45 秒强制催办仍绕过手机前台静默（与“聚焦就不打扰、审批也不例外”存在张力，等用户拍板）。

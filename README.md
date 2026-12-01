@@ -27,7 +27,7 @@ Then open Settings -> 通知路由 / Notification router.
 
 ## How a reminder is decided
 
-1. The Host sees `turn/end` on a non-subagent session, reads the reason (`error` becomes 出错, everything else 回复完成), and takes the last assistant text for the body.
+1. The Host sees `turn/end` on a non-subagent session (`session.header.origin === 'subagent'` is the only test; a `parentSession` alone also covers side conversations, which still ring), reads the reason (`error` becomes 出错, `max-tokens` becomes 回复截断, everything else 回复完成), and takes the last assistant text for the body. The page adds the session's display title to the label it receives.
 2. The Host compares activity, not just focus: a desktop page's focus event and a phone page being visible are both "the person is here". Whoever was active most recently gets the reminder.
 3. A phone page in the foreground is the screen being looked at, so the Host neither rings nor pushes — the card or the reply is already in front of the person.
 4. Otherwise the elected desktop page receives `{type:'ring', …}`; with no desktop page, or a phone that was active more recently than any desktop focus, the Host pushes the phone.

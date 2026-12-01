@@ -141,7 +141,11 @@ const createStore = (initial) => {
   }
 }
 
-const sessions = createStore({ byId: { s1: { id: 's1', title: 'demo' } } })
+const sessions = createStore({ byId: {
+  s1: { id: 's1', title: 'demo' },
+  s2: { id: 's2', origin: 'subagent', parentId: 's1' },
+  s3: { id: 's3', origin: 'side', parentId: 's1' }
+} })
 const statuses = createStore(new Map())
 const viewed = new Set(['s1'])
 const ctx = {
@@ -175,7 +179,7 @@ check('reports the current focus state', socket.sent.at(-1)?.focused, false)
 
 // Focused on the very session being reminded about: stay quiet.
 hasFocus = true
-socket.receive({ type: 'ring', kind: 'done', title: '回复完成 · demo', body: 'hi', sessionId: 's1' })
+socket.receive({ type: 'ring', kind: 'done', title: '回复完成', body: 'hi', sessionId: 's1' })
 await tick()
 check('stays quiet while looking at it', notifications.length, 0)
 const looking = calls.filter((c) => c.url.includes('/decision')).at(-1)
@@ -184,14 +188,14 @@ check('records why it stayed quiet', JSON.parse(looking.body).reason, 'looking')
 // A blocking approval rings even while the page is being watched: it stops the
 // turn until someone acts, so silence there is how a request gets lost.
 const audioBefore = audioStates.length
-socket.receive({ type: 'ring', kind: 'approval', title: '等待审批 · demo', body: 'bash', sessionId: 's1' })
+socket.receive({ type: 'ring', kind: 'approval', title: '等待审批', body: 'bash', sessionId: 's1' })
 await tick()
 check('approval rings even while looking', audioStates.length, audioBefore + 1)
 
 // Focused on another window: the tone still rings.
 hasFocus = true
 viewed.clear()
-socket.receive({ type: 'ring', kind: 'done', title: '回复完成 · other', body: 'hi', sessionId: 's2' })
+socket.receive({ type: 'ring', kind: 'done', title: '回复完成', body: 'hi', sessionId: 's2' })
 await tick()
 check('rings for a session out of view', audioStates.length >= 1, true)
 
@@ -199,12 +203,19 @@ check('rings for a session out of view', audioStates.length >= 1, true)
 hasFocus = false
 visibleState = 'hidden'
 const before = notifications.length
-socket.receive({ type: 'ring', kind: 'error', title: '出错 · demo', body: 'boom', sessionId: 's1' })
+socket.receive({ type: 'ring', kind: 'error', title: '出错', body: 'boom', sessionId: 's1' })
 await tick()
 check('shows a system notification', notifications.length, before + 1)
+// The Host sends the bare label; the page adds the session name it knows.
+check('notification names the session', notifications.at(-1)?.title, '出错 · demo')
 const delivered = calls.filter((c) => c.url.includes('/decision')).at(-1)
 check('reports a real ring', JSON.parse(delivered.body).rang, true)
 check('reports the audio outcome', JSON.parse(delivered.body).audio, 'running')
+
+// A session the list does not know shows the label alone, never a raw id.
+socket.receive({ type: 'ring', kind: 'done', title: '回复完成', body: 'x', sessionId: 'not-in-list' })
+await tick()
+check('unknown session shows the bare label', notifications.at(-1)?.title, '回复完成')
 
 // Autoplay policy blocks the tone: the report must say so instead of claiming a ring.
 class SuspendedAudio extends FakeAudio {
@@ -219,11 +230,24 @@ class SuspendedAudio extends FakeAudio {
 }
 window.AudioContext = SuspendedAudio
 hasFocus = false
-socket.receive({ type: 'ring', kind: 'done', title: '回复完成 · demo', body: 'hi', sessionId: 's1' })
+socket.receive({ type: 'ring', kind: 'done', title: '回复完成', body: 'hi', sessionId: 's1' })
 await tick()
 const blocked = calls.filter((c) => c.url.includes('/decision')).at(-1)
 check('records the blocked audio state', JSON.parse(blocked.body).audio, 'suspended')
 window.AudioContext = FakeAudio
+
+// Pending interactions: the page reports its own sessions but skips subagents.
+// A side conversation has a parent as well and must still be reported.
+const attentionBefore = socket.sent.filter((m) => m.type === 'attention').length
+statuses.set(new Map([
+  ['s2', { pendingInteraction: { kind: 'question', key: 'q-sub' } }],
+  ['s3', { pendingInteraction: { kind: 'question', key: 'q-side', questions: [{ question: '继续吗？' }] } }]
+]))
+await tick()
+const attention = socket.sent.filter((m) => m.type === 'attention').slice(attentionBefore)
+check('no attention for a subagent', attention.some((m) => m.sessionId === 's2'), false)
+check('attention for a side conversation', attention.some((m) => m.sessionId === 's3'), true)
+check('attention carries no title', attention.find((m) => m.sessionId === 's3')?.title, undefined)
 
 // Losing the channel must not crash the page; it reconnects on its own.
 const beforeReconnect = FakeWebSocket.instances.length

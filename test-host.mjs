@@ -18,6 +18,8 @@ const routes = new Map()
 const disposers = []
 let upgradeRoute = null
 let sessionListener = null
+/** Live sessions the Host may look up by id, standing in for `ctx.sessions.get`. */
+const liveSessions = new Map()
 
 const ctx = {
   effect(fn, label) {
@@ -26,6 +28,7 @@ const ctx = {
     if (typeof dispose === 'function') disposers.push(dispose)
     return dispose ?? (() => {})
   },
+  sessions: { get: (id) => liveSessions.get(id) },
   on(event, handler, label) {
     void label
     if (event === 'session/event') sessionListener = handler
@@ -87,7 +90,14 @@ const settle = () => sleep(120)
 const results = []
 const check = (name, actual, expected) => results.push({ name, actual, expected, ok: JSON.stringify(actual) === JSON.stringify(expected) })
 
-const session = { id: 'session-aaaa1111', title: '自研通知插件' }
+// Shaped like the real `Session` the event bus hands over: the id on top, the
+// lineage on the header. An earlier harness put `parentId` on the top level,
+// matched a wrong guess in the Host, and stayed green while every subagent
+// in production rang.
+const session = { id: 'session-aaaa1111', header: {} }
+const child = { id: 'session-bbbb2222', header: { origin: 'subagent', parentSession: 'session-aaaa1111', delegationDepth: 1 } }
+// A side conversation carries a parent too; it is the user's own talk and rings.
+const side = { id: 'session-side007', header: { origin: 'side', parentSession: 'session-aaaa1111' } }
 const turnEnd = (turn, reason = 'completed', extra = {}) => ({
   type: 'turn/end',
   data: { turn, reason: { kind: reason } },
@@ -107,7 +117,8 @@ sessionListener(session, turnEnd(1))
 await settle()
 check('ring reaches the focused page', b.rings.length, 1)
 check('other page stays silent', a.rings.length, 0)
-check('ring carries the label', b.rings[0]?.title, '回复完成 · 自研通知插件')
+check('ring carries the label', b.rings[0]?.title, '回复完成')
+check('ring carries the session for the page to name', b.rings[0]?.sessionId, 'session-aaaa1111')
 check('ring kind is done', b.rings[0]?.kind, 'done')
 
 await a.focus(true)
@@ -125,7 +136,7 @@ check('closed page leaves the table', (await call('/api/notify-router/state')).d
 // A failed turn says so.
 sessionListener(session, turnEnd(3, 'error'))
 await settle()
-check('failure label', a.rings.at(-1)?.title, '出错 · 自研通知插件')
+check('failure label', a.rings.at(-1)?.title, '出错')
 check('failure kind', a.rings.at(-1)?.kind, 'error')
 
 // A deliberate cancellation is not news.
@@ -134,15 +145,32 @@ await settle()
 check('aborted turn is silent', a.rings.length, 2)
 
 // Subagent sessions never ring.
-sessionListener({ ...session, id: 'session-bbbb2222', parentId: 'session-aaaa1111' }, turnEnd(1))
+sessionListener(child, turnEnd(1))
 await settle()
 check('subagent turn is silent', a.rings.length, 2)
+
+// A side conversation has a parent as well; it is the user's own talk.
+sessionListener(side, turnEnd(1))
+await settle()
+check('side conversation rings', a.rings.length, 3)
+check('side ring names its own session', a.rings.at(-1)?.sessionId, 'session-side007')
+
+// A reply cut off at the output ceiling says so instead of passing as finished.
+sessionListener(session, turnEnd(6, 'max-tokens'))
+await settle()
+check('truncated turn is labelled', a.rings.at(-1)?.title, '回复截断')
+check('truncated turn is still a completion', a.rings.at(-1)?.kind, 'done')
 
 // The same event reported twice within a minute rings once.
 sessionListener(session, turnEnd(5))
 sessionListener(session, turnEnd(5))
 await settle()
-check('duplicate delivery is dropped', a.rings.length, 3)
+check('duplicate delivery is dropped', a.rings.length, 5)
+
+// The log strips the shared id prefix, so sessions can be told apart in it.
+const ringLog = (await call('/api/notify-router/state')).trail.filter((entry) => entry.type === 'ring')
+check('log names the session behind the prefix', ringLog.at(-1)?.session, 'aaaa1111')
+check('log keeps the side session distinct', ringLog.some((entry) => entry.session === 'side007'), true)
 
 // A phone page never holds the desk seat but can raise attention requests.
 const seat = (await call('/api/notify-router/state')).election.device
@@ -159,7 +187,7 @@ await settle()
 a.attention({ kind: 'question', key: 'q1', sessionId: 'session-aaaa1111', title: '等待回答 · 自研通知插件', body: '选哪个？' })
 await settle()
 check('attention rings the desk', a.rings.at(-1)?.kind, 'question')
-check('attention keeps its title', a.rings.at(-1)?.title, '等待回答 · 自研通知插件')
+check('attention carries the label', a.rings.at(-1)?.title, '等待回答')
 
 // A second page reporting the same pending interaction must not ring twice.
 const beforeDuplicate = a.rings.length
@@ -167,12 +195,20 @@ a.attention({ kind: 'question', key: 'q1-other-page', sessionId: 'session-aaaa11
 await settle()
 check('duplicate attention is dropped', a.rings.length, beforeDuplicate)
 
+// A page reporting a subagent's question is overruled by the Host, which
+// reads the classification from the session header rather than trusting the page.
+liveSessions.set(child.id, child)
+a.attention({ kind: 'question', key: 'q-child', sessionId: child.id, body: '子代理的问题' })
+await settle()
+check('attention for a subagent is silent', a.rings.length, beforeDuplicate)
+liveSessions.delete(child.id)
+
 // Approvals come from the session log, so they ring with no page involved.
 const beforeApproval = a.rings.length
 sessionListener(session, { type: 'approval/asked', data: { id: 'a1', toolName: 'pwsh', reason: '需要写入工作区之外' } })
 await settle()
 check('approval rings the desk', a.rings.length, beforeApproval + 1)
-check('approval label', a.rings.at(-1)?.title, '等待审批 · 自研通知插件')
+check('approval label', a.rings.at(-1)?.title, '等待审批')
 check('approval body prefers the reason', a.rings.at(-1)?.body, '需要写入工作区之外')
 // Decide it at once so the reminder timer cannot add a ring to the counts below.
 sessionListener(session, { type: 'approval/decided', data: { id: 'a1', outcome: 'allowed-once' } })
@@ -181,7 +217,7 @@ sessionListener(session, { type: 'approval/asked', data: { id: 'a1', toolName: '
 await settle()
 check('duplicate approval is dropped', a.rings.length, beforeApproval + 1)
 
-sessionListener({ ...session, id: 'session-bbbb2222', parentId: 'session-aaaa1111' }, { type: 'approval/asked', data: { id: 'a2', toolName: 'pwsh' } })
+sessionListener(child, { type: 'approval/asked', data: { id: 'a2', toolName: 'pwsh' } })
 await settle()
 check('subagent approval is silent', a.rings.length, beforeApproval + 1)
 

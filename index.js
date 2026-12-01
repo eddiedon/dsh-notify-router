@@ -8,8 +8,8 @@
  * the same socket, with no extra request at the moment of the event.
  *
  * The Host is the only decider: it picks the page that most recently held
- * focus, sends it a `ring` message, and pushes the phone only when no desktop
- * page is present at all.
+ * focus, sends it a `ring` message, and pushes the phone when no desktop page
+ * is present or the phone was in use more recently than any desk.
  */
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -40,7 +40,7 @@ function statePath() {
   return join(home, 'profiles', profile, 'notify-router.json')
 }
 
-export const inject = ['connection', 'webServer']
+export const inject = ['connection', 'webServer', 'sessions']
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -59,12 +59,23 @@ function clampMinutes(value, fallback) {
 }
 
 function shortId(value) {
-  return typeof value === 'string' ? value.slice(0, 8) : null
+  if (typeof value !== 'string') return null
+  // Every session id carries the same `session-` prefix; keeping it would make
+  // every session read identically in the log and hide which one rang.
+  return value.replace(/^session-/, '').slice(0, 8)
 }
+
+/**
+ * A subagent session is a step inside its parent's turn, never news of its
+ * own. DSH keeps that classification on the header as `origin`; a
+ * `parentSession` alone does not qualify, since side conversations and
+ * ordinary forks carry one too.
+ */
+const isSubagent = (session) => session?.header?.origin === 'subagent'
 
 export function apply(ctx, config) {
   const options = {
-    activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 15),
+    activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 5),
     /**
      * A blocking request still unanswered after this long is announced a second
      * time, pushed even if a page looks like it is in front: a card that failed
@@ -131,7 +142,7 @@ export function apply(ctx, config) {
   saveStore()
 
   /** The active window: a saved override wins over the patch-layer default. */
-  let activeWindowMinutes = clampMinutes(store.activeWindowMinutes ?? options.activeWindowMinutes, 15)
+  let activeWindowMinutes = clampMinutes(store.activeWindowMinutes ?? options.activeWindowMinutes, 5)
 
   /** Push one payload to every registered phone, dropping dead subscriptions. */
   const pushAll = async (payload) => {
@@ -271,6 +282,9 @@ export function apply(ctx, config) {
   ctx.on('session/event', (session, event) => {
     try {
       const sessionId = typeof session?.id === 'string' ? session.id : ''
+      // Nothing a subagent session does is news of its own, so none of its
+      // events reach the reminder logic at all.
+      if (isSubagent(session)) return
       if (event?.type === 'turn/start') {
         lastText.delete(sessionId)
         return
@@ -283,24 +297,23 @@ export function apply(ctx, config) {
       // Approvals are recorded as session events, so the Host can announce one
       // without any page being open — which is the case that used to be silent.
       if (event?.type === 'approval/asked') {
-        if (session?.parentId !== undefined && session?.parentId !== null) return
-        if (session?.origin === 'subagent') return
         // Same key a page's attention report uses, so a Host that learns about
         // the approval from the session log and a page that reports it at the
         // same moment still produce exactly one reminder.
         if (dedupe(`${sessionId}:approval`, 5000)) return
-        const title = typeof session?.title === 'string' && session.title !== '' ? session.title : sessionId
         const tool = String(event.data?.toolName ?? '')
         const reason = String(event.data?.reason ?? '')
         const body = (reason !== '' ? reason : tool).replace(/\s+/g, ' ').trim()
+        // The Host names the event only: display titles are a client-side
+        // projection it cannot read, so the page adds the session name.
         const payload = {
           kind: 'approval',
-          title: `等待审批 · ${title}`,
+          title: '等待审批',
           body: body.length > 180 ? `${body.slice(0, 179)}…` : body,
           sessionId
         }
         const approvalId = String(event.data?.id ?? '')
-        if (approvalId !== '') pendingApprovals.set(approvalId, { at: now(), payload, sessionTitle: title, reminded: false })
+        if (approvalId !== '') pendingApprovals.set(approvalId, { at: now(), payload, reminded: false })
         deliver(payload)
         return
       }
@@ -310,22 +323,21 @@ export function apply(ctx, config) {
         return
       }
       if (event?.type !== 'turn/end') return
-      // Subagent sessions are steps inside their parent turn; stay quiet.
-      if (session?.parentId !== undefined && session?.parentId !== null) return
-      if (session?.origin === 'subagent') return
       const reason = event.data?.reason?.kind ?? 'completed'
       // Deliberate cancellations and closed-out turns are not news.
       if (reason === 'aborted' || reason === 'blocked' || reason === 'forked') return
       const turn = String(event.data?.turn ?? '')
       if (dedupe(`${sessionId}:${turn}`)) return
-      const title = typeof session?.title === 'string' && session.title !== '' ? session.title : sessionId
       const text = lastText.get(sessionId) ?? ''
       lastText.delete(sessionId)
       const body = text.replace(/\s+/g, ' ').trim()
       const failed = reason === 'error'
+      // A reply cut off at the output ceiling did end the turn, but the person
+      // should hear that it is incomplete rather than finished.
+      const label = failed ? '出错' : (reason === 'max-tokens' ? '回复截断' : '回复完成')
       deliver({
         kind: failed ? 'error' : 'done',
-        title: `${failed ? '出错' : '回复完成'} · ${title}`,
+        title: label,
         body: body.length > 180 ? `${body.slice(0, 179)}…` : body,
         sessionId
       })
@@ -342,6 +354,10 @@ export function apply(ctx, config) {
   const onAttention = (page, message) => {
     const sessionId = typeof message.sessionId === 'string' ? message.sessionId : ''
     if (sessionId === '') return
+    // The page filters subagents from its own session list, but the Host is
+    // the decider and checks the session header itself: a page whose list has
+    // not caught up, or an older page, must not make a subagent's question ring.
+    if (isSubagent(ctx.sessions?.get(sessionId))) return
     const kind = message.kind === 'approval' ? 'approval' : 'question'
     // Two pages can see the same pending interaction a moment apart; the inner
     // key is not stable across them, so a short window per session and kind is
@@ -349,7 +365,7 @@ export function apply(ctx, config) {
     if (dedupe(`${sessionId}:${kind}`, 5000)) return
     deliver({
       kind,
-      title: typeof message.title === 'string' && message.title !== '' ? message.title : 'DSH',
+      title: kind === 'approval' ? '等待审批' : '等待回答',
       body: typeof message.body === 'string' ? message.body.slice(0, 180) : '',
       sessionId
     })
@@ -441,7 +457,7 @@ export function apply(ctx, config) {
       if (entry.reminded || at - entry.at < options.remindAfterMs) continue
       entry.reminded = true
       note('remind', { session: shortId(entry.payload.sessionId) })
-      deliver({ ...entry.payload, title: `仍在等待审批 · ${entry.sessionTitle}` }, { force: true })
+      deliver({ ...entry.payload, title: '仍在等待审批' }, { force: true })
     }
   }, reminderPeriod)
   reminder.unref?.()

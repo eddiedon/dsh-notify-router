@@ -144,6 +144,18 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /**
+       * The Host names the event; only this page's session list knows the
+       * session's display title, so the page adds it. A session the list does
+       * not know shows the bare label rather than a raw id.
+       */
+      const displayTitle = (payload, sessionId) => {
+        const label = typeof payload.title === 'string' && payload.title !== '' ? payload.title : 'DSH'
+        if (sessionId === '') return label
+        const name = titleOf(sessionId)
+        return name === sessionId ? label : `${label} · ${name}`
+      }
+
       const isViewing = (sessionId) => {
         try {
           const info = ctx.sessions.retainInfo(sessionId)
@@ -210,7 +222,7 @@ window.__ModuleLoader__.load({
           return
         }
         const audio = await chime()
-        const shown = focused ? false : show(payload.title ?? 'DSH', payload.body ?? '', sessionId)
+        const shown = focused ? false : show(displayTitle(payload, sessionId), payload.body ?? '', sessionId)
         report(payload, {
           rang: audio === 'running' || shown,
           reason: null,
@@ -375,7 +387,11 @@ window.__ModuleLoader__.load({
         } catch {}
       }
 
-      /** Sessions spawned by another session stay silent. */
+      /**
+       * Subagent sessions stay silent. The list summary carries the same
+       * `origin` the Host reads from the header; a `parentId` alone also covers
+       * side conversations, which are the user's own talk and must ring.
+       */
       const subagents = new Set()
       const observeSubagents = (snapshot) => {
         const list = Array.isArray(snapshot)
@@ -383,7 +399,7 @@ window.__ModuleLoader__.load({
           : (snapshot?.byId !== undefined ? Object.values(snapshot.byId) : Object.values(snapshot ?? {}))
         for (const summary of list) {
           if (summary === null || typeof summary !== 'object' || typeof summary.id !== 'string') continue
-          if (summary.parentId !== undefined && summary.parentId !== null) subagents.add(summary.id)
+          if (summary.origin === 'subagent') subagents.add(summary.id)
         }
       }
       observeSubagents(ctx.sessions.list.getSnapshot())
@@ -422,12 +438,13 @@ window.__ModuleLoader__.load({
           const detail = approval
             ? (interaction?.toolName ?? '等待审批')
             : (interaction?.questions?.[0]?.question ?? '等待回答')
+          // The Host derives the label from the kind and the page adds the
+          // session name when it shows the reminder, so no title travels here.
           send({
             type: 'attention',
             kind: approval ? 'approval' : 'question',
             key,
             sessionId: id,
-            title: `${approval ? '等待审批' : '等待回答'} · ${titleOf(id)}`,
             body: truncate(detail, 180)
           })
         }
@@ -557,7 +574,7 @@ window.__ModuleLoader__.load({
               ? `没有设备在场（${state.election.reason ?? '未知'}）`
               : `交给 ${String(state.election.deviceId ?? state.election.device).slice(0, 8)}…（${state.election.reason ?? '未知'}）`)
         return React.createElement('div', { style: { display: 'grid', gap: '12px', padding: '16px' } },
-          React.createElement('div', { style: { opacity: 0.8 } }, '宿主每五秒 ping 一次这条连接，连续两次没有回应就判定设备已离开；在场的那台会直接收到提醒，不在场时改推手机。'),
+          React.createElement('div', { style: { opacity: 0.8 } }, '宿主每四秒 ping 一次这条连接，连续两次没有回应就判定设备已离开；在场的那台会直接收到提醒，不在场时改推手机。'),
           row('本机设备', deviceId),
           row('通道', channel),
           row('当前选举', verdictText),
