@@ -183,6 +183,14 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 
 至此投递链的每一环都有两条路：参数到达走 URL 直达；没到达走信箱认领（启动时 + 唤醒时）；openSession 后一律 1.5 秒复查防恢复覆盖。
 
+### 2026-12-06 流水降噪：成功路径静默，异常路径留证
+
+排障期的观测点在功能验收后成了噪音：`deeplink-none` 每次页面加载一条（桌面每次刷新都刷）、成功跳转一轮吐 `opened`/`confirmed`/双份 `waiting` 三五条。
+
+- `client.js`：删 `deeplink-none` 上报（排障使命已完成，再怀疑旧缓存时临时加回即可）；`opened`/`confirmed` 静默——视图变化本身就是成功报告，只有异常路径（`reclaimed`/`lost`/`threw`）和等待（`waiting`）上报。
+- `index.js`：`/decision` 对 `deeplink-waiting` 按会话 10 秒去重（iOS 双实例时同一次跳转不再记两条 wait）。
+- 保留：`pending set/claimed`（冷启动链路证据）、`reclaimed/lost/threw`（异常证据）、`waiting`（首次）、原有全部判定记录。
+
 ### 2026-12-06 深链三次修复：iOS 会丢 URL 参数，改走宿主 302
 
 第二版（等列表就绪）部署后 iOS 仍不跳，但这次流水给了决定性证据：**一条 `deeplink-*` 记录都没有**，且 `read` 早于 `ws-open` 两秒、全程无 close/open 对——页面只是被 iOS 从挂起中唤醒到前台，从未发生带参数的导航；冷启动时 `openWindow('/?dshSession=…')` 则被 iOS 主屏 App 按 manifest `start_url` 规范化，**查询参数被丢弃**，页面在 `/` 上启动。我重写时还把"没有参数"的静默 return 留下了，导致无法区分"没参数"和"代码没跑"——这层可观测性缺口是我的失误。

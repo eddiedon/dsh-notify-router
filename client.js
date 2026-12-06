@@ -335,13 +335,6 @@ window.__ModuleLoader__.load({
         const url = new URL(window.location.href)
         const sessionId = url.searchParams.get('dshSession')
         if (sessionId === null || sessionId === '') {
-          // Without a report here, a silent page is indistinguishable from an
-          // old cached bundle; the trail is the only window on the device.
-          fetch(DECISION, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ deviceId, reason: 'deeplink-none' })
-          }).catch(() => {})
           // iOS hands a cold-opened home-screen app the start_url, whatever
           // the worker asked for. The tapped session is waiting at the Host.
           fetch(PENDING)
@@ -406,7 +399,6 @@ window.__ModuleLoader__.load({
               inFront = (ctx.sessions.retainInfo(sessionId)?.getSnapshot?.()?.retainedBy?.mainView ?? 0) > 0
             } catch {}
             if (inFront) {
-              report('confirmed')
               return
             }
             try {
@@ -421,7 +413,8 @@ window.__ModuleLoader__.load({
         const open = () => {
           try {
             ctx.uiWorkspace.openSession(sessionId)
-            report('opened')
+            // Success is silent: the view changing is its own report. Only
+            // the recovery paths (reclaimed / lost) reach the trail.
             verifyLater()
           } catch (error) {
             report(`threw:${String(error).slice(0, 80)}`)

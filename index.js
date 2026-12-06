@@ -538,6 +538,13 @@ export function apply(ctx, config) {
             audio: typeof body.audio === 'string' ? body.audio : null,
             permission: typeof body.permission === 'string' ? body.permission : null
           })
+          if (body.reason === 'deeplink-waiting' && typeof body.sessionId === 'string') {
+            // iOS can open two page instances for one tap; without this the
+            // trail shows the same wait twice per deep link.
+            if (dedupe(`notify:${body.sessionId}:waiting`, 10000)) {
+              return json({ ok: true })
+            }
+          }
           // A page that reports "looking" is a page showing that session in a
           // visible, focused main view: the person has just read it. The badge
           // counts pushes nobody has looked at, so this is the moment to spend
