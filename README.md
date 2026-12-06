@@ -20,7 +20,7 @@ Then open Settings -> 通知路由 / Notification router.
 
 - `index.js` — Host half: the socket, the heartbeat, the election, the JSON routes, Web Push delivery.
 - `push.js` — VAPID (RFC 8292) signing and aes128gcm (RFC 8291) encryption on node:crypto.
-- `sw.js` — Service Worker: shows pushes and opens `/?dshSession=<id>` on tap.
+- `sw.js` — Service Worker: shows pushes, puts the unread count on the app icon badge (iOS 17+ Home Screen web app), and opens `/?dshSession=<id>` on tap.
 - `client.js` — browser half: the socket and its reconnect loop, focus reporting, the settings section.
 - `test-host.mjs` / `test-client.mjs` / `test-push.mjs` — harnesses; each prints PASS/FAIL and exits non-zero on failure.
 - `docs/DEVLOG.md` — development log and handover notes (Chinese). Read this before changing anything: it records the final rules, the rejected designs, and how to reload without restarting.

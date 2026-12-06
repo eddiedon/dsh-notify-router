@@ -45,12 +45,17 @@ DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网
 
 - `{type:'ring', kind:'done'|'error'|'approval'|'question', title, body, sessionId, sentAt}` — `title` 只是事件标签（回复完成 / 回复截断 / 出错 / 等待审批 / 等待回答），页面收到后用会话列表里的显示标题拼成「标签 · 会话名」；列表里没有的会话只显示标签，不露原始 ID
 
+**宿主 → 手机（Web Push payload）**
+
+- `{title, body, sessionId, unread}` — `unread` 是这一条推出后的未读数，Service Worker 用它设应用图标角标。每推一条加一；手机页面回到前台、或用户点开通知，则清零（见下）
+
 **HTTP 路由**（都在 `/api/notify-router/` 前缀下，除 `sw.js` 外都要登录）
 
 | 路由 | 方法 | 用途 |
 |---|---|---|
-| `state` | GET | 设置页读设备表、当前归属、最近 20 条判定 |
+| `state` | GET | 设置页读设备表、当前归属、未读角标数、最近 20 条判定 |
 | `decision` | POST | 页面回报“是否真的响了”以及音频/权限状态 |
+| `read` | POST | 手机页面回到前台时回报已读 `{deviceId, unread:0}`，宿主把未读数清零。带数字时**只降不升**，旧页面不会把新计数拨回去 |
 | `push-key` | GET | 取 VAPID 公钥 |
 | `subscribe` | POST | 保存推送订阅；**`mobile` 不是 true 直接 400** |
 | `config` | GET/POST | 读改活动窗口 |
@@ -58,7 +63,7 @@ DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网
 
 ## 五、状态落在哪
 
-- `~/.dsh/profiles/<profile>/notify-router.json`：VAPID 密钥、推送订阅数组（每条含 `endpoint`/`keys`/`mobile`/`createdAt`）、`activeWindowMinutes`
+- `~/.dsh/profiles/<profile>/notify-router.json`：VAPID 密钥、推送订阅数组（每条含 `endpoint`/`keys`/`mobile`/`createdAt`）、`activeWindowMinutes`、`unread`（图标角标数，推送加一、手机回前台清零）
 - `~/.dsh/profiles/<profile>/notify-router.log`：**插件自己写的判定流水**，每次 apply 清空重写。排查只看这个文件，不要指望宿主 stdout——我们被它坑过：某次 stdout 突然不再写日志，导致完全失去观测
 
 ## 六、最终判定规则（按顺序）
@@ -126,11 +131,15 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 
 `test-client.mjs` 覆盖：连接与 deviceId、连上即上报焦点、看着会话时静默、审批即使看着也响、失焦时通知+音频、通知标题由页面拼会话名（列表里没有的会话只显示标签）、音频被拦如实上报 `suspended`、页面不上报子代理的待处理交互但照常上报 side 会话、断线重连。
 
+角标用例（`test-host.mjs` 末段）：未读从 0 起、每推一条加一、`/read` 带更大的数字不会把计数拨高、`/read` 带 0 清零、`/state` 读到清零后的值。
+
 ## 十一、已知限制
 
 - 手机开着 DSH 放桌上，会被当成“人在手机”，桌面因此不响。
 - 桌面窗口一直聚焦、人却离开（例如远程桌面挂着），与真人无法区分。
 - iOS 后台不保活，App 关掉后只剩推送一条路。
+- 角标只在 **iOS 17+ 的主屏 Web App** 上显示，Safari 标签页里没有图标自然也没有角标；Mac 程序坞 Web App 不显示（系统不支持）。
+- 角标数字是“推出去没人看的条数”，不是按会话算的未读：同一会话推三条就是 3。
 - Windows 上 Edge 的通知是否弹横幅取决于系统勿扰/横幅设置，插件管不了。
 - 审批卡片不渲染的真实原因仍未查明（DSH 客户端侧），目前靠 45 秒兜底推送缓解。
 
@@ -142,6 +151,20 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 4. `package.json` 仍是 `private: true`，尚未发布 npm。
 
 ## 十三、改动记录
+
+### 2026-12-06 未读角标
+
+用户要“和微信一样”的图标红角标，能看出有几条没看。本次改动：
+
+- `index.js`：`pushAll` 每推一条 `store.unread` 加一并落盘，payload 带 `unread`；新增 `POST /api/notify-router/read`，手机页面回前台时清零，带数字时只降不升；`/state` 暴露 `unread`。
+- `sw.js`：push handler 收到 `unread` 后调 `self.navigator.setAppBadge(n)`；点开通知调 `clearAppBadge()`。只在 iOS 17+ 主屏 Web App 上可见。
+- `client.js`：手机页面在 focus / visibilitychange 变为可见、以及 socket 连上时页面可见，调 `clearAppBadge()` 并 `POST /read`；两秒内去重。设置页显示当前未读角标数。
+- 测试：`test-host.mjs` 新增 7 条角标断言，全套 49 条通过。
+- 版本号 0.1.0 → 0.2.0。
+- 实机验收（iPhone 主屏 Web App）：三条递增推送后图标显示 3，点开 App 后角标消失。
+
+**踩坑（第一版实机不显示，排查了半天才找到）**：第一版把调用写成了 `self.registration.setAppBadge?.(unread)`。Badging API 按规范只定义在 `Navigator` / `WorkerNavigator` 上，`ServiceWorkerRegistration` 上根本没有这个方法；可选链 `?.` 让这一行在 `undefined` 上静默跳过，`try/catch` 也抓不到任何东西——表现就是「通知正常到、角标永远不出现、零报错」。正确写法是 WebKit 官方示例的 `self.navigator.setAppBadge(n)`，并且不要用 `?.`，让错误能暴露到 `console.error`。
+另一个坑：改完 `sw.js` 后 iPhone 不会自动换新 Service Worker，必须在 DSH App 里**彻底关掉再重开一次**（页面加载时触发 `registration.update()`，新 SW 等旧的退出才激活）；没走这一步就重测，跑的还是旧 SW。
 
 ### 2026-12-01 子代理误提醒修复
 

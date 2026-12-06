@@ -24,11 +24,26 @@ self.addEventListener('push', (event) => {
   const title = typeof payload.title === 'string' ? payload.title : 'DSH'
   const body = typeof payload.body === 'string' ? payload.body : ''
   const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : ''
-  event.waitUntil(self.registration.showNotification(title, {
-    body,
-    tag: sessionId === '' ? 'notify-router' : `notify-router:${sessionId}`,
-    data: { sessionId }
-  }))
+  const unread = Number(payload.unread)
+  event.waitUntil((async () => {
+    // The app icon badge is the unread count the Host sent with this push.
+    // The Badging API lives on `navigator`, which workers expose as
+    // `self.navigator`; `registration` has no such method. A failure here is
+    // logged rather than swallowed: the badge silently missing is exactly
+    // the symptom a wrong call would produce.
+    if (Number.isFinite(unread) && unread > 0) {
+      try {
+        await self.navigator.setAppBadge(unread)
+      } catch (error) {
+        console.error('[notify-router] setAppBadge failed', error)
+      }
+    }
+    await self.registration.showNotification(title, {
+      body,
+      tag: sessionId === '' ? 'notify-router' : `notify-router:${sessionId}`,
+      data: { sessionId }
+    })
+  })())
 })
 
 self.addEventListener('notificationclick', (event) => {
@@ -37,6 +52,13 @@ self.addEventListener('notificationclick', (event) => {
   const sessionId = typeof data.sessionId === 'string' ? data.sessionId : ''
   const target = targetUrl(sessionId)
   event.waitUntil((async () => {
+    // Opening the notification means the person has seen what arrived, so the
+    // badge count starts over from here.
+    try {
+      await self.navigator.clearAppBadge()
+    } catch (error) {
+      console.error('[notify-router] clearAppBadge failed', error)
+    }
     // Our worker scope is /api/notify-router/, so it does not control the page and
     // postMessage would never reach it. Focus the existing window and navigate it
     // to the deep link instead; that works for any same-origin window.

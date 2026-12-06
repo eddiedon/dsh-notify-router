@@ -5,6 +5,7 @@ window.__ModuleLoader__.load({
     const WS_PATH = '/api/notify-router/ws'
     const DECISION = '/api/notify-router/decision'
     const STATE = '/api/notify-router/state'
+    const READ = '/api/notify-router/read'
     const STORAGE_KEY = 'dsh-notify-router:device'
     const MUTE_KEY = 'dsh-notify-router:muted'
 
@@ -179,6 +180,32 @@ window.__ModuleLoader__.load({
         }).catch(() => {})
       }
 
+      /**
+       * Coming to the front on the phone means the person can see everything
+       * that was pushed, so the icon badge is spent. The page also clears the
+       * badge itself: the worker sets it in the background, and the count the
+       * Host keeps and the count on the icon must agree.
+       */
+      let badgeClearedAt = 0
+      const reportRead = () => {
+        if (!isMobileDevice) return
+        const at = Date.now()
+        // iOS fires focus and visibilitychange together on the same return;
+        // one report per couple of seconds is enough.
+        if (at - badgeClearedAt < 2000) return
+        badgeClearedAt = at
+        try {
+          void navigator.clearAppBadge()
+        } catch (error) {
+          console.error('[notify-router] clearAppBadge failed', error)
+        }
+        fetch(READ, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ deviceId, unread: 0 })
+        }).catch(() => {})
+      }
+
       /** Show a system notification when the window is not the one in front. */
       const show = (title, body, sessionId) => {
         try {
@@ -261,6 +288,7 @@ window.__ModuleLoader__.load({
           reconnectDelay = 1000
           setStatus('已连接')
           sendFocus()
+          if (visibleNow()) reportRead()
         })
         next.addEventListener('message', (event) => {
           let message
@@ -292,9 +320,15 @@ window.__ModuleLoader__.load({
 
       const onFocus = () => sendFocus()
       const onBlur = () => sendFocus()
-      const onVisibility = () => sendFocus()
+      const onVisibility = () => {
+        sendFocus()
+        if (visibleNow()) reportRead()
+      }
       if (typeof window !== 'undefined') {
-        window.addEventListener('focus', onFocus)
+        window.addEventListener('focus', () => {
+          onFocus()
+          reportRead()
+        })
         window.addEventListener('blur', onBlur)
         document.addEventListener('visibilitychange', onVisibility)
         window.addEventListener('online', onFocus)
@@ -579,6 +613,7 @@ window.__ModuleLoader__.load({
           row('通道', channel),
           row('当前选举', verdictText),
           row('活动窗口', state?.activeWindowMinutes === undefined ? '—' : `${String(state.activeWindowMinutes)} 分钟`),
+          row('未读角标', state?.unread === undefined ? '—' : String(state.unread)),
           devices.length === 0 ? null : React.createElement('div', { style: { display: 'grid', gap: '4px' } },
             React.createElement('div', { style: { opacity: 0.7 } }, '已连接的页面：'),
             ...devices.map((device, index) => React.createElement('code', { key: `${device.id}-${String(index)}`, style: { wordBreak: 'break-all' } },

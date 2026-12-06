@@ -17,7 +17,11 @@ if (subscriptions.length === 0) {
 const payload = {
   title: process.argv[2] ?? 'DSH 测试推送',
   body: process.argv[3] ?? `直接推送测试 ${new Date().toLocaleTimeString()}`,
-  sessionId: process.argv[4] ?? ''
+  sessionId: process.argv[4] ?? '',
+  // The badge the Service Worker puts on the app icon. Without this the
+  // push arrives but leaves the icon alone, which is what a plain "did the
+  // channel work" check wants.
+  ...(process.argv[5] === undefined ? {} : { unread: Number(process.argv[5]) })
 }
 
 for (const subscription of subscriptions) {

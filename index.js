@@ -23,6 +23,7 @@ const WS_PATH = '/api/notify-router/ws'
 const ROUTES = {
   state: '/api/notify-router/state',
   decision: '/api/notify-router/decision',
+  read: '/api/notify-router/read',
   pushKey: '/api/notify-router/push-key',
   subscribe: '/api/notify-router/subscribe',
   worker: '/api/notify-router/sw.js',
@@ -131,6 +132,12 @@ export function apply(ctx, config) {
   if (store === null || typeof store !== 'object') store = {}
   if (store.vapid?.publicKey === undefined) store.vapid = createVapidKeys()
   if (!Array.isArray(store.subscriptions)) store.subscriptions = []
+  /**
+   * Notifications pushed to the phone that nobody has looked at yet. It is
+   * the number the app icon badge shows: every push adds one, a page that
+   * comes to the front on the phone reports them read and it drops to zero.
+   */
+  if (!Number.isFinite(store.unread)) store.unread = 0
   const saveStore = () => {
     try {
       mkdirSync(dirname(statePath()), { recursive: true })
@@ -144,7 +151,11 @@ export function apply(ctx, config) {
   /** The active window: a saved override wins over the patch-layer default. */
   let activeWindowMinutes = clampMinutes(store.activeWindowMinutes ?? options.activeWindowMinutes, 5)
 
-  /** Push one payload to every registered phone, dropping dead subscriptions. */
+  /**
+   * Push one payload to every registered phone, dropping dead subscriptions.
+   * The payload carries the unread count after this push, so the worker can
+   * put it on the app icon.
+   */
   const pushAll = async (payload) => {
     const statuses = []
     // Only a phone is a push target: a desktop page rings itself, so pushing to
@@ -154,9 +165,12 @@ export function apply(ctx, config) {
       note('push', { subscriptions: 0, statuses: [], reason: 'no-phone-subscription' })
       return statuses
     }
+    store.unread = Math.min(9999, store.unread + 1)
+    saveStore()
+    const withBadge = { ...payload, unread: store.unread }
     for (const subscription of [...targets]) {
       try {
-        const result = await sendPush(subscription, payload, store.vapid, subject)
+        const result = await sendPush(subscription, withBadge, store.vapid, subject)
         statuses.push(result.status)
         if (result.gone) {
           store.subscriptions = store.subscriptions.filter((entry) => entry.endpoint !== subscription.endpoint)
@@ -527,6 +541,27 @@ export function apply(ctx, config) {
         }
       }),
       ctx.connection.fetch.register({
+        path: ROUTES.read,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const body = await request.json().catch(() => null)
+          if (body === null) {
+            return json({ ok: false, error: 'invalid read report' }, 400)
+          }
+          // A page on the phone that comes to the front has shown the person
+          // everything that arrived, so the count starts over. A report that
+          // names a count only ever lowers it, never raises: an old page must
+          // not turn back the clock on a newer one.
+          const before = store.unread
+          const reported = Number(body.unread)
+          store.unread = Number.isFinite(reported) ? Math.min(store.unread, Math.max(0, reported)) : 0
+          if (store.unread !== before) saveStore()
+          note('read', { device: shortId(body.deviceId), unread: store.unread })
+          return json({ ok: true, unread: store.unread })
+        }
+      }),
+      ctx.connection.fetch.register({
         path: ROUTES.worker,
         methods: ['GET'],
         requestBody: 'buffered',
@@ -580,6 +615,7 @@ export function apply(ctx, config) {
             ok: true,
             activeWindowMinutes,
             election: elect(),
+            unread: store.unread,
             subscriptions: store.subscriptions.length,
             trail: trail.slice(-20),
             devices: [...pages.values()].map((page) => ({

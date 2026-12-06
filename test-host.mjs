@@ -299,6 +299,24 @@ const phoneSub = await post('/api/notify-router/subscribe', {
 })
 check('phone push subscription is accepted', phoneSub.status, 200)
 
+// The icon badge is the number of pushes nobody has looked at: each push
+// adds one, a page that comes to the front on the phone reports them read
+// and it drops to zero. The phone subscription above points at a closed
+// port, so the delivery itself fails, but the count is kept before the send
+// and is what the badge would show.
+check('unread starts at zero', (await call('/api/notify-router/state')).unread, 0)
+sessionListener(session, turnEnd(7))
+await settle()
+check('a push raises the unread count', (await call('/api/notify-router/state')).unread, 1)
+sessionListener(session, turnEnd(8))
+await settle()
+check('a second push raises it again', (await call('/api/notify-router/state')).unread, 2)
+const staleRead = await post('/api/notify-router/read', { deviceId: 'device-phone', unread: 5 })
+check('a read report never raises the count', staleRead.body.unread, 2)
+const read = await post('/api/notify-router/read', { deviceId: 'device-phone', unread: 0 })
+check('a read report clears the count', read.status === 200 && read.body.unread === 0, true)
+check('the cleared count is what the page sees', (await call('/api/notify-router/state')).unread, 0)
+
 // A blocking request that is still unanswered must be announced again: the
 // first card may never have reached the screen.
 const reminderPage = await openPage('device-remind')
