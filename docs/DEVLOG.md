@@ -160,6 +160,7 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 - **桌面看过即清。** 桌面页面在 `handleRing` 判"正在看该会话"时本来就会 POST `/decision` 带 `reason:'looking'`；宿主收到后把该会话从 `unreadSessions` 移除。这正是"桌面看过了，手机角标也清"，用的是插件已有的通道，不碰 DSH 内部。
 - 手机回前台的 `/read` 仍清整个集合；带数字时只保留最新几条，语义不变。
 - 测试：`test-host.mjs` 角标段改为"同会话两条是 1、另一会话是 2、looking 只清单条、read 清全部"，共 12 条断言。
+- 版本号 0.2.0 → 0.3.0（五批合并：深链、审批单路径、在场判定、静音上宿主、角标按会话）。
 
 ### 2026-12-06 复盘落地 · 第四批：静音上宿主
 
