@@ -24,6 +24,7 @@ const ROUTES = {
   state: '/api/notify-router/state',
   decision: '/api/notify-router/decision',
   read: '/api/notify-router/read',
+  mute: '/api/notify-router/mute',
   pushKey: '/api/notify-router/push-key',
   subscribe: '/api/notify-router/subscribe',
   worker: '/api/notify-router/sw.js',
@@ -133,6 +134,13 @@ export function apply(ctx, config) {
   if (store.vapid?.publicKey === undefined) store.vapid = createVapidKeys()
   if (!Array.isArray(store.subscriptions)) store.subscriptions = []
   /**
+   * Sessions the person muted. Kept on the Host so the choice follows them
+   * across devices; a per-browser list meant a desktop mute left the phone
+   * still pushing.
+   */
+  if (!Array.isArray(store.muted)) store.muted = []
+  store.muted = store.muted.filter((id) => typeof id === 'string')
+  /**
    * Notifications pushed to the phone that nobody has looked at yet. It is
    * the number the app icon badge shows: every push adds one, a page that
    * comes to the front on the phone reports them read and it drops to zero.
@@ -238,6 +246,12 @@ export function apply(ctx, config) {
     const desk = verdict.device === null ? null : pages.get(verdict.device)
     const deskAt = desk === undefined || desk === null ? 0 : desk.lastFocusAt
 
+    // A muted session is silent everywhere; the page used to decide this on
+    // its own, which left a mute on one browser unknown to every other.
+    if (store.muted.includes(payload.sessionId)) {
+      note('skip', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'muted' })
+      return 'skip'
+    }
     // A phone page in the foreground is the screen being looked at, so nothing
     // else needs to ring: the card or the reply is already in front of them.
     if (phoneInFront() && options.force !== true) {
@@ -566,6 +580,27 @@ export function apply(ctx, config) {
         }
       }),
       ctx.connection.fetch.register({
+        path: ROUTES.mute,
+        methods: ['GET', 'POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'GET') {
+            return json({ ok: true, muted: store.muted })
+          }
+          const body = await request.json().catch(() => null)
+          if (body === null || typeof body.sessionId !== 'string' || body.sessionId === '') {
+            return json({ ok: false, error: 'invalid mute request' }, 400)
+          }
+          const id = body.sessionId
+          const muted = body.muted === true
+          const before = store.muted.length
+          store.muted = muted ? [...new Set([...store.muted, id])] : store.muted.filter((entry) => entry !== id)
+          if (store.muted.length !== before || muted) saveStore()
+          note('mute', { session: shortId(id), muted })
+          return json({ ok: true, muted: store.muted })
+        }
+      }),
+      ctx.connection.fetch.register({
         path: ROUTES.worker,
         methods: ['GET'],
         requestBody: 'buffered',
@@ -621,6 +656,7 @@ export function apply(ctx, config) {
             election: elect(),
             unread: store.unread,
             subscriptions: store.subscriptions.length,
+            muted: store.muted,
             trail: trail.slice(-20),
             devices: [...pages.values()].map((page) => ({
               id: page.deviceId,

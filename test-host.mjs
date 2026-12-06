@@ -37,9 +37,13 @@ const ctx = {
   connection: {
     fetch: {
       register(route) {
-        const key = `${route.path}|${route.methods.join(',')}`
-        routes.set(key, route)
-        return () => routes.delete(key)
+        // Key per method, so a route that answers both GET and POST is found
+        // by either helper rather than only by its exact joined signature.
+        const keys = route.methods.map((method) => `${route.path}|${method}`)
+        for (const key of keys) routes.set(key, route)
+        return () => {
+          for (const key of keys) routes.delete(key)
+        }
       }
     }
   },
@@ -344,6 +348,25 @@ check('a read report never raises the count', staleRead.body.unread, 2)
 const read = await post('/api/notify-router/read', { deviceId: 'device-phone', unread: 0 })
 check('a read report clears the count', read.status === 200 && read.body.unread === 0, true)
 check('the cleared count is what the page sees', (await call('/api/notify-router/state')).unread, 0)
+
+// The mute list lives on the Host: a muted session is silent on every
+// device, and the choice survives a browser change because it is not in
+// localStorage any more.
+check('nothing is muted at first', (await call('/api/notify-router/state')).muted, [])
+const muteOn = await post('/api/notify-router/mute', { sessionId: session.id, muted: true })
+check('muting echoes the list', muteOn.body.muted, [session.id])
+const unreadBeforeMuted = (await call('/api/notify-router/state')).unread
+sessionListener(session, turnEnd(9))
+await settle()
+check('a muted session does not push', (await call('/api/notify-router/state')).unread, unreadBeforeMuted)
+check('the skip names the reason', (await call('/api/notify-router/state')).trail.some((entry) => entry.type === 'skip' && entry.reason === 'muted'), true)
+const muteOff = await post('/api/notify-router/mute', { sessionId: session.id, muted: false })
+check('unmuting removes it', muteOff.body.muted, [])
+sessionListener(session, turnEnd(10))
+await settle()
+check('an unmuted session pushes again', (await call('/api/notify-router/state')).unread, unreadBeforeMuted + 1)
+const muteInvalid = await post('/api/notify-router/mute', { sessionId: '' })
+check('a mute without a session is refused', muteInvalid.status, 400)
 
 // A blocking request that is still unanswered must be announced again: the
 // first card may never have reached the screen.

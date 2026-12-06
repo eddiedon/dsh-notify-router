@@ -6,8 +6,8 @@ window.__ModuleLoader__.load({
     const DECISION = '/api/notify-router/decision'
     const STATE = '/api/notify-router/state'
     const READ = '/api/notify-router/read'
+    const MUTE = '/api/notify-router/mute'
     const STORAGE_KEY = 'dsh-notify-router:device'
-    const MUTE_KEY = 'dsh-notify-router:muted'
 
     const inject = [
       'sessions',
@@ -16,22 +16,6 @@ window.__ModuleLoader__.load({
       'uiWorkspace',
       'slots'
     ]
-
-    function readMuted() {
-      try {
-        const raw = localStorage.getItem(MUTE_KEY)
-        const parsed = raw === null ? [] : JSON.parse(raw)
-        return new Set(Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [])
-      } catch {
-        return new Set()
-      }
-    }
-
-    function writeMuted(muted) {
-      try {
-        localStorage.setItem(MUTE_KEY, JSON.stringify([...muted]))
-      } catch {}
-    }
 
     function truncate(text, max) {
       const collapsed = String(text).replace(/\s+/g, ' ').trim()
@@ -103,7 +87,6 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       const deviceId = readDeviceId()
-      const muted = readMuted()
       /** Phones cannot show page notifications; they are only a push target. */
       const isMobileDevice = typeof navigator !== 'undefined' && /iPhone|iPad|iPod/i.test(navigator.userAgent)
 
@@ -234,10 +217,6 @@ window.__ModuleLoader__.load({
        */
       const handleRing = async (payload) => {
         const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : ''
-        if (sessionId !== '' && muted.has(sessionId)) {
-          report(payload, { rang: false, reason: 'muted' })
-          return
-        }
         const focused = focusedNow()
         // A page that is in front and showing the session already has the card
         // on screen, which is enough for a completion notice. A blocking request
@@ -519,7 +498,9 @@ window.__ModuleLoader__.load({
         const refresh = React.useCallback(async () => {
           try {
             const response = await fetch(STATE)
-            setState(response.ok ? await response.json() : { ok: false, status: response.status })
+            const next = response.ok ? await response.json() : { ok: false, status: response.status }
+            setState(next)
+            if (Array.isArray(next.muted)) setMutedIds(next.muted)
           } catch (error) {
             setState({ ok: false, error: String(error) })
           }
@@ -530,27 +511,42 @@ window.__ModuleLoader__.load({
         const [push, setPush] = React.useState('未启用')
         const [prepared, setPrepared] = React.useState(null)
         const [draftWindow, setDraftWindow] = React.useState(null)
-        const [mutedIds, setMutedIds] = React.useState(() => [...readMuted()])
+        const [mutedIds, setMutedIds] = React.useState([])
+        const setMute = async (id, next) => {
+          try {
+            const response = await fetch(MUTE, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ sessionId: id, muted: next })
+            })
+            if (!response.ok) return
+            const result = await response.json()
+            setMutedIds(Array.isArray(result.muted) ? result.muted : [])
+          } catch {}
+        }
         const muteCurrent = () => {
           const list = ctx.sessions.list.getSnapshot()
           const byId = list?.byId ?? {}
           for (const summary of Object.values(byId)) {
             const info = ctx.sessions.retainInfo(summary.id)
             if ((info?.getSnapshot?.().retainedBy?.mainView ?? 0) > 0) {
-              muted.add(summary.id)
-              writeMuted(muted)
-              setMutedIds([...muted])
+              void setMute(summary.id, true)
               return
             }
           }
         }
         const unmute = (id) => {
-          muted.delete(id)
-          writeMuted(muted)
-          setMutedIds([...muted])
+          void setMute(id, false)
         }
         React.useEffect(() => {
           let alive = true
+          // The mute list lives on the Host, so it is the same on every device.
+          fetch(MUTE)
+            .then((response) => (response.ok ? response.json() : { muted: [] }))
+            .then((result) => {
+              if (alive && Array.isArray(result.muted)) setMutedIds(result.muted)
+            })
+            .catch(() => {})
           preparePush()
             .then((value) => {
               if (!alive) return
@@ -651,7 +647,7 @@ window.__ModuleLoader__.load({
           mutedIds.length === 0 ? null : React.createElement('div', { style: { display: 'grid', gap: '4px' } },
             ...mutedIds.map((id) => React.createElement('div', { key: id, style: { display: 'flex', gap: '8px', alignItems: 'center' } },
               React.createElement('code', null, id.slice(0, 8)),
-              React.createElement('button', { type: 'button', onClick: () => void unmute(id) }, '取消静音')))),
+            React.createElement('button', { type: 'button', onClick: () => void unmute(id) }, '取消静音')))),
           React.createElement('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
             React.createElement('span', { style: { opacity: 0.7 } }, '活动窗口（分钟）'),
             React.createElement('input', {

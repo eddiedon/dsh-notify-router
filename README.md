@@ -36,6 +36,8 @@ Approval and question requests are blocking: they stop the turn until someone ac
 
 The decision trail is written to `notify-router.log` next to the profile state file, so diagnosis never depends on how the host's stdout was captured.
 
+The mute list lives on the Host too (`notify-router.json`), so a session muted on one device is silent on every device.
+
 ## Limitations
 
 - A browser that keeps a window focused on an unattended machine (for example over remote desktop) is indistinguishable from a person sitting there.

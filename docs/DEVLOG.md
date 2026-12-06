@@ -59,11 +59,12 @@
 | `push-key` | GET | 取 VAPID 公钥 |
 | `subscribe` | POST | 保存推送订阅；**`mobile` 不是 true 直接 400** |
 | `config` | GET/POST | 读改活动窗口 |
+| `mute` | GET/POST | 读改静音列表（宿主持有，跨设备一致）。POST 带 `{sessionId, muted}` |
 | `sw.js` | GET | 下发 Service Worker |
 
 ## 五、状态落在哪
 
-- `~/.dsh/profiles/<profile>/notify-router.json`：VAPID 密钥、推送订阅数组（每条含 `endpoint`/`keys`/`mobile`/`createdAt`）、`activeWindowMinutes`、`unread`（图标角标数，推送加一、手机回前台清零）
+- `~/.dsh/profiles/<profile>/notify-router.json`：VAPID 密钥、推送订阅数组（每条含 `endpoint`/`keys`/`mobile`/`createdAt`）、`activeWindowMinutes`、`muted`（静音会话 id 数组，跨设备）、`unread`（图标角标数，推送加一、手机回前台清零）
 - `~/.dsh/profiles/<profile>/notify-router.log`：**插件自己写的判定流水**，每次 apply 清空重写。排查只看这个文件，不要指望宿主 stdout——我们被它坑过：某次 stdout 突然不再写日志，导致完全失去观测
 
 ## 六、最终判定规则（按顺序）
@@ -150,6 +151,14 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 3. `package.json` 仍是 `private: true`，尚未发布 npm。
 
 ## 十三、改动记录
+
+### 2026-12-06 复盘落地 · 第四批：静音上宿主
+
+静音列表原来存在浏览器 `localStorage`，换台设备就没：桌面静音了，手机还推。
+
+- `index.js`：store 新增 `muted: string[]`；`deliver()` 入口查表，静音会话直接 `skip` 并记 `reason:'muted'`；新增 `GET/POST /api/notify-router/mute`；`/state` 带出 `muted`。
+- `client.js`：删 `MUTE_KEY` 与本地读写；设置页打开和每次刷新时从宿主拿列表，静音/取消改为 POST 宿主。`handleRing` 不再本地判断静音——宿主在 `deliver` 就拦住了，ring 根本不会发给页面。
+- 测试：`test-host.mjs` 新增七条用例（初始为空、静音回显、静音会话不推、skip 原因、取消后恢复、空 id 拒绝）。顺手修了测试桩的路由键：原来按 `path|GET,POST` 整串存，多方法路由用 `post()` 找不到，现在按方法逐个建键。
 
 ### 2026-12-06 复盘落地 · 第三批：在场判定
 
