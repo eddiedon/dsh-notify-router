@@ -257,6 +257,34 @@ sessionListener({ ...session, id: 'session-eeee5555' }, { type: 'approval/decide
 await awakePhone.close()
 await settle()
 
+// Holding focus does not keep a page at the desk forever. The window applies
+// to focused pages too: a window left focused on an unattended machine must
+// hand over to the phone once its last focus is older than the window.
+const lingering = await openPage('device-lingering')
+await lingering.focus(true)
+await settle()
+check('a just-focused page holds the seat', (await call('/api/notify-router/state')).election.reason, 'focused')
+const realNow = Date.now
+Date.now = () => realNow() + 2 * 60 * 1000 // window is one minute in this harness
+const aged = await call('/api/notify-router/state')
+check('a focused page older than the window loses the seat', aged.election.reason, 'idle')
+check('the aged page is still connected', aged.devices.length, 1)
+const lingeringRings = lingering.rings.length
+sessionListener({ ...session, id: 'session-aaaa1111' }, { type: 'turn/end', data: { turn: 't-aged', reason: { kind: 'completed' } } })
+await sleep(250)
+const agedTrail = (await call('/api/notify-router/state')).trail
+// The phone was active earlier in this run, so the trail may say phone-newer
+// rather than idle; what matters is that the empty seat sent it to the phone.
+check('an event while the seat is empty goes to the phone', agedTrail.some((entry) => entry.type === 'push-start' && entry.kind === 'done' && entry.session === 'aaaa1111'), true)
+check('the aged page does not ring', lingering.rings.length, lingeringRings)
+Date.now = realNow
+await lingering.focus(false)
+await lingering.focus(true)
+await settle()
+check('a fresh focus takes the seat back', (await call('/api/notify-router/state')).election.reason, 'focused')
+await lingering.close()
+await settle()
+
 // A page that stops answering pings is dropped without any close frame, which
 // is what a frozen or silently disconnected tab looks like.
 const frozen = await openPage('device-frozen')

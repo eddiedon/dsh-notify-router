@@ -194,9 +194,13 @@ export function apply(ctx, config) {
       // A phone cannot show page notifications, so it never holds the desk
       // seat; it is only the push target.
       if (page.mobile) continue
-      // A page that still holds focus counts as "at the desk" without decay;
-      // the window only applies once focus has moved elsewhere.
-      if (!page.focused && at - page.lastFocusAt > windowMs) continue
+      // Presence is three facts: the socket is up, the page was focused
+      // within the window, and it is the most recent such page. Holding
+      // focus does not exempt a page from the window — a window left
+      // focused on an unattended machine is exactly the case it must not
+      // win. (An earlier revision exempted focused pages; it was reverted
+      // on 2026-12-06 by the owner's decision.)
+      if (at - page.lastFocusAt > windowMs) continue
       if (best === null || page.lastFocusSeq > best.lastFocusSeq) {
         bestId = id
         best = page
