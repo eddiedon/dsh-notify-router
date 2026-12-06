@@ -111,6 +111,9 @@ globalThis.localStorage = {
   getItem: () => 'device-test',
   setItem() {}
 }
+// Node 26 exposes navigator as getter-only; an iPhone UA turns the mobile
+// paths (badge clearing, wake claims) on for the cases below.
+Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'iPhone' }, configurable: true })
 globalThis.Notification = class {
   static permission = 'granted'
   static requestPermission = async () => 'granted'
@@ -231,6 +234,24 @@ check('the view is reclaimed when restore wins', JSON.parse(reclaim.body).reason
 pendingIntent = null
 sessions.set(coldSnapshot)
 await tick()
+
+// A wake from suspension reconnects the socket while visible; that wake is a
+// claim window for a tap iOS never delivered to the worker's click handler.
+pendingIntent = 'session-wake'
+hasFocus = true
+visibleState = 'visible'
+socket.close()
+await tick(1100)
+check('a wake claims the stashed session', calls.some((c) => String(c.url).includes('/pending') && (c.method ?? 'GET') === 'GET'), true)
+const wakeSnapshot = sessions.getSnapshot()
+sessions.set({ byId: { ...wakeSnapshot.byId, 'session-wake': { id: 'session-wake', title: 'wake' } } })
+await tick()
+check('the claimed session opens once listed', openedSessions.includes('session-wake'), true)
+pendingIntent = null
+sessions.set(wakeSnapshot)
+await tick()
+hasFocus = false
+visibleState = 'hidden'
 
 const lateId = 'session-late'
 applyWithUrl(`https://example.test/?dshSession=${lateId}`)

@@ -171,6 +171,18 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 
 **实机验收（当日 20:21，iPhone 后台点通知）**：流水完整呈现 `pending set → deeplink-waiting → deeplink-opened → deeplink-reclaimed`。reclaimed 的出现直接证实了恢复覆盖的判断——openSession 成功后 1.5 秒复查发现视图已被启动恢复夺走，二次纠正生效，用户确认跳转成功。信箱路径（冷启动）本次未触发（URL 参数已到达，页面走直达路径并清了信箱），留待 App 被杀场景自然验证。
 
+### 2026-12-06 深链五次修复：信箱写入提前到 push 事件（iOS 有时跳过 notificationclick）
+
+验收后又报"不稳定"。流水对比出规律：成功的三轮（12:21/12:24/12:37）都有 `pending set`——notificationclick 被唤醒了；失败的一轮（12:41）`push 201` 之后**什么都没有**——iOS 在 App 挂起时间短时直接把页面带到前台，**根本不唤醒 SW 跑 notificationclick**，信箱是空的，页面也无从认领。同一设备同一天，SW 唤醒与否近似抛硬币。
+
+修复（把写入时机挪到必然发生的时刻）：
+
+- `sw.js` push handler：收到推送（SW 必然被唤醒，通知显示即证明）就先 POST 信箱，不等点击。notificationclick 的 POST 保留（幂等，更新时间戳）。
+- `client.js`：新增 `claimPendingOnWake()`——挂起恢复的边界（visibilitychange 变可见、socket 重连时页面可见）主动 GET 信箱认领，3 秒节流，仅手机执行。此前只有页面**加载**（apply）才认领，挂起恢复不重跑 apply，12:41 那次唤醒的旧页面就没人认领。
+- 测试：client 新增两条（socket 重连触发认领；认领后列表带上 id 才打开）。桩加 iPhone navigator（Node 26 的 navigator 是 getter-only，用 defineProperty 覆盖）。
+
+至此投递链的每一环都有两条路：参数到达走 URL 直达；没到达走信箱认领（启动时 + 唤醒时）；openSession 后一律 1.5 秒复查防恢复覆盖。
+
 ### 2026-12-06 深链三次修复：iOS 会丢 URL 参数，改走宿主 302
 
 第二版（等列表就绪）部署后 iOS 仍不跳，但这次流水给了决定性证据：**一条 `deeplink-*` 记录都没有**，且 `read` 早于 `ws-open` 两秒、全程无 close/open 对——页面只是被 iOS 从挂起中唤醒到前台，从未发生带参数的导航；冷启动时 `openWindow('/?dshSession=…')` 则被 iOS 主屏 App 按 manifest `start_url` 规范化，**查询参数被丢弃**，页面在 `/` 上启动。我重写时还把"没有参数"的静默 return 留下了，导致无法区分"没参数"和"代码没跑"——这层可观测性缺口是我的失误。

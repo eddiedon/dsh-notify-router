@@ -269,6 +269,7 @@ window.__ModuleLoader__.load({
           setStatus('已连接')
           sendFocus()
           if (visibleNow()) reportRead()
+          if (visibleNow() && isMobileDevice) claimPendingOnWake()
         })
         next.addEventListener('message', (event) => {
           let message
@@ -303,6 +304,7 @@ window.__ModuleLoader__.load({
       const onVisibility = () => {
         sendFocus()
         if (visibleNow()) reportRead()
+        if (visibleNow() && isMobileDevice) claimPendingOnWake()
       }
       if (typeof window !== 'undefined') {
         window.addEventListener('focus', () => {
@@ -358,6 +360,26 @@ window.__ModuleLoader__.load({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ clear: true })
       }).catch(() => {})
+      /**
+       * A wake from suspension is a claim window: iOS sometimes skips the
+       * worker's notificationclick and just brings the suspended page back,
+       * so the page asks the Host for a stashed tap whenever it comes back
+       * to the front. The push handler fills the mailbox at delivery time —
+       * the one moment the worker is guaranteed to run.
+       */
+      let lastWakeClaimAt = 0
+      const claimPendingOnWake = () => {
+        const at = Date.now()
+        if (at - lastWakeClaimAt < 3000) return
+        lastWakeClaimAt = at
+        fetch(PENDING)
+          .then((response) => (response.ok ? response.json() : null))
+          .then((intent) => {
+            const id = intent?.sessionId
+            if (typeof id === 'string' && id !== '') consumeSession(id, false)
+          })
+          .catch(() => {})
+      }
       const consumeSession = (sessionId, fromUrl) => {
         if (fromUrl) {
           // The worker also stashed the target in case the URL never arrived;

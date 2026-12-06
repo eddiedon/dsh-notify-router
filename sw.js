@@ -32,6 +32,20 @@ self.addEventListener('push', (event) => {
   const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : ''
   const unread = Number(payload.unread)
   event.waitUntil((async () => {
+    // The push event is the one moment the worker is guaranteed to run; a
+    // later notificationclick is not — iOS sometimes wakes the page straight
+    // to the foreground and skips the handler entirely. Stash the target now,
+    // so the mailbox is filled whether or not the tap ever reaches us.
+    if (sessionId !== '') {
+      try {
+        await fetch('/api/notify-router/pending', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId })
+        })
+      } catch {}
+    }
     // The app icon badge is the unread count the Host sent with this push.
     // The Badging API lives on `navigator`, which workers expose as
     // `self.navigator`; `registration` has no such method. A failure here is
