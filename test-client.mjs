@@ -14,7 +14,7 @@ let factory
 
 let hasFocus = false
 let visibleState = 'hidden'
-let pageUrl = 'https://example.test/?dshSession=session-deeplink'
+let pageUrl = 'https://example.test/'
 
 class FakeWebSocket {
   static instances = []
@@ -87,7 +87,7 @@ globalThis.window = {
       factory = spec.factory
     }
   },
-  location: { href: pageUrl },
+  location: { get href() { return pageUrl } },
   addEventListener() {},
   removeEventListener() {},
   focus() {},
@@ -152,7 +152,8 @@ const createStore = (initial) => {
 const sessions = createStore({ byId: {
   s1: { id: 's1', title: 'demo' },
   s2: { id: 's2', origin: 'subagent', parentId: 's1' },
-  s3: { id: 's3', origin: 'side', parentId: 's1' }
+  s3: { id: 's3', origin: 'side', parentId: 's1' },
+  'session-deeplink': { id: 'session-deeplink', title: 'target' }
 } })
 const statuses = createStore(new Map())
 const viewed = new Set(['s1'])
@@ -175,19 +176,53 @@ mod.apply(ctx)
 
 const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms))
 const results = []
-const check = (name, actual, expected) => results.push({ name, actual, expected, ok: JSON.stringify(actual) === JSON.stringify(expected) })
+// Snapshot the actual value: several cases below mutate the same arrays, and
+// a stored reference would print the final state instead of what was compared.
+const check = (name, actual, expected) => {
+  const frozen = JSON.stringify(actual)
+  results.push({
+    name,
+    actual: frozen === undefined ? undefined : JSON.parse(frozen),
+    expected,
+    ok: frozen === JSON.stringify(expected)
+  })
+}
 
 await tick()
-const socket = FakeWebSocket.instances.at(-1)
+let socket = FakeWebSocket.instances.at(-1)
 
 check('opens a secure channel', socket.url.startsWith('wss://'), true)
 check('carries the device id', socket.url.includes('deviceId=device-test'), true)
 check('announces focus on connect', socket.sent.at(-1)?.type, 'focus')
 check('reports the current focus state', socket.sent.at(-1)?.focused, false)
-// A tapped push lands on /?dshSession=<id>; this page is the only consumer,
-// so it must open the session and strip the parameter exactly once.
-check('deep link opens the session', openedSessions, ['session-deeplink'])
+
+// A tapped push lands on /?dshSession=<id>; this page is the only consumer.
+// openSession throws unless the list already carries the id, so the consumer
+// waits for the list the same way DSH's own liveshare viewer does.
+const applyWithUrl = (url) => {
+  pageUrl = url
+  openedSessions.length = 0
+  calls.length = 0
+  const mod = factory(() => ({}))
+  mod.apply(ctx)
+}
+applyWithUrl('https://example.test/?dshSession=session-deeplink')
+check('deep link opens a listed session at once', openedSessions, ['session-deeplink'])
 check('deep link strips the parameter', calls.find((c) => c.method === 'REPLACE')?.url, '/')
+
+const lateId = 'session-late'
+applyWithUrl(`https://example.test/?dshSession=${lateId}`)
+check('an unlisted target is not opened yet', openedSessions, [])
+const snapshot = sessions.getSnapshot()
+sessions.set({ byId: { ...snapshot.byId, [lateId]: { id: lateId, title: 'late' } } })
+await tick()
+check('it opens once the list carries the id', openedSessions, [lateId])
+sessions.set(snapshot)
+await tick()
+check('it does not open twice', openedSessions, [lateId])
+// The deep-link applies above opened fresh sockets; the ring cases below
+// talk to the page that is live now.
+socket = FakeWebSocket.instances.at(-1)
 
 // Focused on the very session being reminded about: stay quiet.
 hasFocus = true

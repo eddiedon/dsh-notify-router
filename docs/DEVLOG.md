@@ -152,6 +152,15 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 
 ## 十三、改动记录
 
+### 2026-12-06 深链二次修复：等会话列表就绪再打开
+
+第一批修完深链后 iOS 实机仍不跳。根因不是 iOS，是**调用时机**：`ctx.uiWorkspace.openSession()` 是同步的，有两个前提在 `apply()` 里几乎必然不满足——①`uiWorkspace` 服务可能还没注册（插件 apply 顺序官方明文不保证，`dsh-client-ui-workspace/src/client/index.ts:141-150`）；②会话列表还没拉到时 `sessions.retain` 直接抛 `unknown session`（`dsh-api-session-controller/src/client/sessions/manager.ts:143-147`）。两个异常都被我第一版的 `try/catch` 吞掉，所以什么都没发生。桌面"有时能跳"是列表有缓存、id 已在 `summaries` 里。
+
+修法照抄 DSH 自己给 liveshare viewer 写的模式（`dsh-experimental-liveshare/src/client/viewer-session.ts:38-66`）：先查 `ctx.sessions.list.getSnapshot().byId[id]`，在就立刻 `openSession`；不在就 `subscribe` 等它出现，出现后**先退订再打开**，防止重入。
+
+- `client.js` `openFromDeepLink()`：改为上述等待逻辑；每一步结果（`opened` / `waiting` / `threw:…`）POST 回 `/decision` 记进流水，下次实机验证直接看 `notify-router.log` 的 `reason: 'deeplink-*'`。
+- `test-client.mjs`：深链用例改为三条——已在列表立即打开；不在列表时等 `sessions.set` 带上 id 后才打开；列表再变不重复打开。顺手修了测试桩两处：`window.location.href` 改为 getter（原来 `pageUrl` 改了但 `href` 不跟）；`check()` 对 `actual` 存快照（原来存引用，多条用例共用同一数组时打印失真，第一条曾显示成最后一条的值）。
+
 ### 2026-12-06 复盘落地 · 第五批：角标按会话算 + 桌面看过即清
 
 原计划是接官方 `completionUnread`。侦察发现读书记录由 `ctx.sessionStatus` 在**宿主内存**维护，不落盘、重启清零，接过去会让角标在重启后归零，比现状（落盘的 `unread` 整数）还差；而且宿主进程内调 `follow()` 要过 `remoteAccess.allows()` 的会话访问过滤，行为无文档背书。所以改为不接官方服务，解两个真正的问题：

@@ -320,18 +320,57 @@ window.__ModuleLoader__.load({
        * never looks at this parameter, so without this consumer the link
        * landed on whatever view the app restored. The parameter is consumed
        * once and stripped, so a refresh does not reopen the session.
+       *
+       * openSession cannot be called from here directly: it is synchronous,
+       * throws when the session list has not loaded the id yet, and the
+       * workspace service may not even be registered this early. The same
+       * wait DSH uses for its own liveshare viewer applies: open as soon as
+       * the list carries the id, unsubscribing first so the open cannot
+       * re-enter the listener.
        */
       const openFromDeepLink = () => {
-        try {
-          const url = new URL(window.location.href)
-          const sessionId = url.searchParams.get('dshSession')
-          if (sessionId === null || sessionId === '') return
-          url.searchParams.delete('dshSession')
-          window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
-          ctx.uiWorkspace.openSession(sessionId)
-        } catch (error) {
-          console.error('[notify-router] deep link failed', error)
+        const url = new URL(window.location.href)
+        const sessionId = url.searchParams.get('dshSession')
+        if (sessionId === null || sessionId === '') return
+        url.searchParams.delete('dshSession')
+        window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+        const report = (outcome) => fetch(DECISION, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ deviceId, sessionId, reason: `deeplink-${outcome}` })
+        }).catch(() => {})
+        const open = () => {
+          try {
+            ctx.uiWorkspace.openSession(sessionId)
+            report('opened')
+          } catch (error) {
+            report(`threw:${String(error).slice(0, 80)}`)
+            console.error('[notify-router] openSession failed', error)
+          }
         }
+        const listed = () => {
+          try {
+            return ctx.sessions.list.getSnapshot()?.byId?.[sessionId] !== undefined
+          } catch {
+            return false
+          }
+        }
+        if (listed()) {
+          open()
+          return
+        }
+        report('waiting')
+        ctx.effect(() => {
+          let opened = false
+          const onListed = () => {
+            if (opened || !listed()) return
+            opened = true
+            unsubscribe()
+            open()
+          }
+          const unsubscribe = ctx.sessions.list.subscribe(onListed)
+          return () => unsubscribe()
+        }, 'notify-router: deep link')
       }
       openFromDeepLink()
 
