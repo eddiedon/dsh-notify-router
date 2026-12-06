@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
     const STATE = '/api/notify-router/state'
     const READ = '/api/notify-router/read'
     const MUTE = '/api/notify-router/mute'
+    const PENDING = '/api/notify-router/pending'
     const STORAGE_KEY = 'dsh-notify-router:device'
 
     const inject = [
@@ -339,19 +340,67 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ deviceId, reason: 'deeplink-none' })
           }).catch(() => {})
+          // iOS hands a cold-opened home-screen app the start_url, whatever
+          // the worker asked for. The tapped session is waiting at the Host.
+          fetch(PENDING)
+            .then((response) => (response.ok ? response.json() : null))
+            .then((intent) => {
+              const id = intent?.sessionId
+              if (typeof id === 'string' && id !== '') consumeSession(id, false)
+            })
+            .catch(() => {})
           return
         }
-        url.searchParams.delete('dshSession')
-        window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+        consumeSession(sessionId, true)
+      }
+      const clearPending = () => fetch(PENDING, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ clear: true })
+      }).catch(() => {})
+      const consumeSession = (sessionId, fromUrl) => {
+        if (fromUrl) {
+          // The worker also stashed the target in case the URL never arrived;
+          // it arrived, so the stash must not fire on some future boot.
+          clearPending()
+          try {
+            const url = new URL(window.location.href)
+            url.searchParams.delete('dshSession')
+            window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+          } catch {}
+        }
         const report = (outcome) => fetch(DECISION, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ deviceId, sessionId, reason: `deeplink-${outcome}` })
         }).catch(() => {})
+        // DSH's own boot restore reselects the last session once the lists
+        // settle; whoever writes last wins. Re-check a moment later and take
+        // the view back if the restore landed on top of us.
+        const verifyLater = () => {
+          setTimeout(() => {
+            let inFront = false
+            try {
+              inFront = (ctx.sessions.retainInfo(sessionId)?.getSnapshot?.()?.retainedBy?.mainView ?? 0) > 0
+            } catch {}
+            if (inFront) {
+              report('confirmed')
+              return
+            }
+            try {
+              ctx.uiWorkspace.openSession(sessionId)
+              report('reclaimed')
+            } catch (error) {
+              report(`lost:${String(error).slice(0, 60)}`)
+              console.error('[notify-router] deep link lost to restore', error)
+            }
+          }, 1500)
+        }
         const open = () => {
           try {
             ctx.uiWorkspace.openSession(sessionId)
             report('opened')
+            verifyLater()
           } catch (error) {
             report(`threw:${String(error).slice(0, 80)}`)
             console.error('[notify-router] openSession failed', error)

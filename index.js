@@ -26,6 +26,7 @@ const ROUTES = {
   read: '/api/notify-router/read',
   mute: '/api/notify-router/mute',
   open: '/api/notify-router/open',
+  pending: '/api/notify-router/pending',
   pushKey: '/api/notify-router/push-key',
   subscribe: '/api/notify-router/subscribe',
   worker: '/api/notify-router/sw.js',
@@ -649,6 +650,46 @@ export function apply(ctx, config) {
           // opens this route instead and the redirect carries the id.
           const target = sessionId === '' ? '/' : `/?dshSession=${encodeURIComponent(sessionId)}`
           return new Response(null, { status: 302, headers: { location: target } })
+        }
+      }),
+      ctx.connection.fetch.register({
+        path: ROUTES.pending,
+        methods: ['GET', 'POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          // iOS home-screen apps ignore the URL a service worker hands to
+          // clients.openWindow (WebKit bug 259212): a cold-opened page always
+          // lands on start_url. So the worker stashes the tapped session here
+          // first, and the page — however iOS opened it — claims it on boot.
+          if (request.method === 'POST') {
+            const body = await request.json().catch(() => null)
+            if (body === null) return json({ ok: false, error: 'invalid pending' }, 400)
+            if (body.clear === true) {
+              if (store.pendingSession !== null) {
+                store.pendingSession = null
+                saveStore()
+              }
+              return json({ ok: true, cleared: true })
+            }
+            if (typeof body.sessionId !== 'string' || body.sessionId === '') {
+              return json({ ok: false, error: 'invalid pending' }, 400)
+            }
+            store.pendingSession = body.sessionId
+            store.pendingSessionAt = Date.now()
+            saveStore()
+            note('pending', { session: shortId(body.sessionId), set: true })
+            return json({ ok: true })
+          }
+          const id = typeof store.pendingSession === 'string' ? store.pendingSession : ''
+          const at = Number(store.pendingSessionAt)
+          store.pendingSession = null
+          store.pendingSessionAt = null
+          saveStore()
+          // A claim older than two minutes is stale: the tap it belonged to
+          // is long over, and opening that session now would only surprise.
+          const fresh = id !== '' && Number.isFinite(at) && Date.now() - at < 120000
+          if (id !== '') note('pending', { session: shortId(id), claimed: fresh })
+          return json({ ok: true, sessionId: fresh ? id : null })
         }
       }),
       ctx.connection.fetch.register({

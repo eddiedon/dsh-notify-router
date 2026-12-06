@@ -58,6 +58,19 @@ self.addEventListener('notificationclick', (event) => {
   const sessionId = typeof data.sessionId === 'string' ? data.sessionId : ''
   const target = targetUrl(sessionId)
   event.waitUntil((async () => {
+    // iOS ignores the URL handed to openWindow for a cold home-screen app
+    // (WebKit 259212), so the page cannot rely on arriving with parameters:
+    // stash the target with the Host first, and the page claims it on boot.
+    if (sessionId !== '') {
+      try {
+        await fetch('/api/notify-router/pending', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId })
+        })
+      } catch {}
+    }
     // Opening the notification means the person has seen what arrived, so the
     // badge count starts over from here.
     try {

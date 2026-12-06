@@ -152,6 +152,23 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 
 ## 十三、改动记录
 
+### 2026-12-06 深链四次修复：宿主待取信箱 + 二次纠正（iOS openWindow 丢 URL 为 WebKit 已确认限制）
+
+第三版实机流水终于给出完整因果：三次点击中，后台恢复路径（navigate）**完整走通**——`deeplink-none`（旧实例唤醒）→ `deeplink-waiting` → `deeplink-opened`，`openSession` 无异常；但用户看到的仍是首页。而冷启动路径两次 `deeplink-none`，302 也救不了。
+
+查证（应户主要求先查资料）：
+
+- **WebKit bug 259212（上游确认，meshmonitor issue #4463 因它标记 BLOCKED 关闭）**：iOS 主屏 Web App 上 `clients.openWindow(url)` **忽略传入 URL，一律打开 manifest `start_url`**。"当 App 完全关闭时，Service Worker 没有任何受支持的方法控制 iOS PWA 打开的 URL。" 查询参数、路径参数、302 重定向全部无效——冷启动丢参数是平台限制，非我方代码问题。
+- codex 第二意见（subagent_codex）与上述一致，并指出后台路径的 `deeplink-opened` 只证明 openSession 调用成功，不证明视图未被覆盖：DSH 自己的启动恢复 `restoreSelection`（navigation.ts:474-538）等两个列表 ready 后重选上次会话，谁后写谁赢。推荐"持久化待取意图 + 恢复稳定后消费 + 后置条件验证"，明确反对固定延时竞速为主机制。
+
+修复（两者结合）：
+
+- **宿主待取信箱**（解决冷启动）：`POST /api/notify-router/pending {sessionId}` 存（SW 在 notificationclick 的 waitUntil 里先发，带 credentials）；`GET` 原子消费并返回（超 2 分钟视为过期丢弃）；`POST {clear:true}` 清除（URL 直达成功时页面调用，防残留误跳）。
+- **二次纠正**（解决恢复覆盖）：openSession 成功后 1.5 秒复查主视图（`retainInfo(id).retainedBy.mainView>0`）：仍在 → `deeplink-confirmed`；被覆盖 → 重调 openSession → `deeplink-reclaimed`；重调也失败 → `deeplink-lost:*`。
+- `client.js`：无参启动时先上报 `deeplink-none` 再 GET 信箱；带参启动消费 URL 并清信箱。两条路径共用 `consumeSession`（等列表→openSession→verifyLater）。
+- `sw.js`：notificationclick 先 POST 信箱再走原有 focus/navigate/openWindow。
+- 测试：host 新增信箱三断言（存取一次消费、clear）；client 新增待取消费、列表就绪后打开、恢复覆盖后 reclaimed、URL 到达清信箱，共四条。
+
 ### 2026-12-06 深链三次修复：iOS 会丢 URL 参数，改走宿主 302
 
 第二版（等列表就绪）部署后 iOS 仍不跳，但这次流水给了决定性证据：**一条 `deeplink-*` 记录都没有**，且 `read` 早于 `ws-open` 两秒、全程无 close/open 对——页面只是被 iOS 从挂起中唤醒到前台，从未发生带参数的导航；冷启动时 `openWindow('/?dshSession=…')` 则被 iOS 主屏 App 按 manifest `start_url` 规范化，**查询参数被丢弃**，页面在 `/` 上启动。我重写时还把"没有参数"的静默 return 留下了，导致无法区分"没参数"和"代码没跑"——这层可观测性缺口是我的失误。

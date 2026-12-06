@@ -120,12 +120,16 @@ globalThis.Notification = class {
 }
 globalThis.fetch = async (url, init) => {
   calls.push({ url: String(url), method: init?.method ?? 'GET', body: init?.body })
+  if (String(url).includes('/pending') && (init?.method ?? 'GET') === 'GET') {
+    return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: pendingIntent }) }
+  }
   return {
     ok: true,
     status: 200,
     json: async () => ({ ok: true, activeWindowMinutes: 5, devices: [], trail: [], election: { device: null, reason: 'no-device' } })
   }
 }
+let pendingIntent = null
 globalThis.setInterval = () => 0
 globalThis.clearInterval = () => {}
 
@@ -209,6 +213,24 @@ const applyWithUrl = (url) => {
 applyWithUrl('https://example.test/?dshSession=session-deeplink')
 check('deep link opens a listed session at once', openedSessions, ['session-deeplink'])
 check('deep link strips the parameter', calls.find((c) => c.method === 'REPLACE')?.url, '/')
+check('a parameter arrival clears the stash', calls.some((c) => String(c.url).includes('/pending') && c.method === 'POST'), true)
+
+// Cold opens on iOS carry no parameter: the page claims the tapped session
+// from the Host instead. DSH's boot restore may land on top of the open, so
+// the page re-checks the main view a moment later and takes the view back.
+pendingIntent = 'session-pending'
+applyWithUrl('https://example.test/')
+check('a stashed tap is claimed without a parameter', openedSessions, [])
+const coldSnapshot = sessions.getSnapshot()
+sessions.set({ byId: { ...coldSnapshot.byId, 'session-pending': { id: 'session-pending', title: 'cold' } } })
+await tick()
+check('the claimed session opens once listed', openedSessions, ['session-pending'])
+await tick(1600)
+const reclaim = calls.filter((c) => String(c.url).includes('/decision')).at(-1)
+check('the view is reclaimed when restore wins', JSON.parse(reclaim.body).reason, 'deeplink-reclaimed')
+pendingIntent = null
+sessions.set(coldSnapshot)
+await tick()
 
 const lateId = 'session-late'
 applyWithUrl(`https://example.test/?dshSession=${lateId}`)

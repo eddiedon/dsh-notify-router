@@ -340,6 +340,19 @@ check('the redirect carries the session id', redirect.headers.get('location'), '
 const bare = await openRoute.fetch(new Request('http://localhost/api/notify-router/open', { method: 'GET' }))
 check('a redirect without an id lands on home', bare.headers.get('location'), '/')
 
+// Cold opens on iOS always land on start_url, so the worker stashes the
+// tapped session here and the page claims it once it is up, whoever opened.
+const pendingRoute = routes.get('/api/notify-router/pending|GET')
+await post('/api/notify-router/pending', { sessionId: 'session-tap999' })
+const claim = await pendingRoute.fetch(new Request('http://localhost/api/notify-router/pending', { method: 'GET' }))
+check('the page claims a stashed tap', (await claim.json()).sessionId, 'session-tap999')
+const empty = await pendingRoute.fetch(new Request('http://localhost/api/notify-router/pending', { method: 'GET' }))
+check('a claim is consumed once', (await empty.json()).sessionId, null)
+await post('/api/notify-router/pending', { sessionId: 'session-tap999' })
+await post('/api/notify-router/pending', { clear: true })
+const cleared = await pendingRoute.fetch(new Request('http://localhost/api/notify-router/pending', { method: 'GET' }))
+check('a URL arrival clears the stash', (await cleared.json()).sessionId, null)
+
 // The icon badge counts unread sessions, not pushes: a second push about the
 // same session is still one, a different session makes two. A page that comes
 // to the front on the phone spends them all; a desktop page that reports
