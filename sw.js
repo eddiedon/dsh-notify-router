@@ -8,8 +8,11 @@ self.addEventListener('activate', (event) => {
 })
 
 function targetUrl(sessionId) {
-  // DSH's client already understands `?dshSession=<id>` and opens that session
-  // on boot, so the deep link reuses it instead of inventing a parameter.
+  // The deep link is ours, not DSH's: the stock client never reads this
+  // parameter. client.js consumes it on load (openSession, then strip the
+  // parameter). The name was inherited from a community plugin that used to
+  // do the same on this profile; once that plugin was removed the link went
+  // dead until the consumer moved here.
   const path = sessionId === '' ? '/' : `/?dshSession=${encodeURIComponent(sessionId)}`
   return new URL(path, self.location.origin).href
 }

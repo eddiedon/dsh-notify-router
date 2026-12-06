@@ -335,6 +335,27 @@ window.__ModuleLoader__.load({
       }
       open()
 
+      /**
+       * Deep link from a tapped push: the worker opens `/?dshSession=<id>`,
+       * and this page is the only thing that reads it. The stock DSH client
+       * never looks at this parameter, so without this consumer the link
+       * landed on whatever view the app restored. The parameter is consumed
+       * once and stripped, so a refresh does not reopen the session.
+       */
+      const openFromDeepLink = () => {
+        try {
+          const url = new URL(window.location.href)
+          const sessionId = url.searchParams.get('dshSession')
+          if (sessionId === null || sessionId === '') return
+          url.searchParams.delete('dshSession')
+          window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+          ctx.uiWorkspace.openSession(sessionId)
+        } catch (error) {
+          console.error('[notify-router] deep link failed', error)
+        }
+      }
+      openFromDeepLink()
+
       ctx.effect(() => () => {
         if (reconnectTimer !== null) clearTimeout(reconnectTimer)
         try {

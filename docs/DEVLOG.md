@@ -152,6 +152,15 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 
 ## 十三、改动记录
 
+### 2026-12-06 复盘落地 · 第一批：修深链 + 清死文件
+
+**深链其实早就坏了。** 点开推送打开的 `/?dshSession=<id>`，整个 DSH 实现里没有任何代码读它——官方 Web 前端不读 `location.search`、不注册 Service Worker。这个参数是社区插件 `dsh-web-push-notification` 的客户端在 `apply()` 里自己消费的；11-30 那轮会话验证"点开直达"时它还装着，所以通过了。它被卸载后（启动日志 12-01 起每次报 `patch: entry "dsh-web-push-notification" not found`），链接就落空了。用户感觉"有时能跳"，是 iOS 恢复 Web App 时还原了上次会话视图，恰好与推送目标重合。
+
+- `client.js`：新增 `openFromDeepLink()`，读 `dshSession` → `replaceState` 清参数 → `ctx.uiWorkspace.openSession()`。
+- `sw.js`：改掉"DSH's client already understands `?dshSession`"这条错误注释，写明消费方在本插件。
+- `test-client.mjs`：新增两条用例守住深链（打开目标会话、参数被清成 `/`）。
+- profile 清理（工作区外）：删 `cordis.patch.yml` 第 499–508 行那段悬空的 `dsh-web-push-notification` 配置（10 行，备份在 `cordis.patch.yml.bak-notify-router-20261206`）；删死文件 `dsh-notify.json`（Windows Toast 插件残留，该插件从未装过浏览器端）和 `web-push/state.json`（上面那个插件的 VAPID 与订阅）。
+
 ### 2026-12-06 未读角标
 
 用户要“和微信一样”的图标红角标，能看出有几条没看。本次改动：

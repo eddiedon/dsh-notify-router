@@ -9,10 +9,12 @@ const code = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
 const calls = []
 const notifications = []
 const audioStates = []
+const openedSessions = []
 let factory
 
 let hasFocus = false
 let visibleState = 'hidden'
+let pageUrl = 'https://example.test/?dshSession=session-deeplink'
 
 class FakeWebSocket {
   static instances = []
@@ -85,12 +87,18 @@ globalThis.window = {
       factory = spec.factory
     }
   },
-  location: { href: 'https://example.test/' },
+  location: { href: pageUrl },
   addEventListener() {},
   removeEventListener() {},
   focus() {},
   AudioContext: FakeAudio,
-  WebSocket: FakeWebSocket
+  WebSocket: FakeWebSocket,
+  history: {
+    state: null,
+    replaceState(state, unused, next) {
+      calls.push({ url: String(next), method: 'REPLACE' })
+    }
+  }
 }
 globalThis.WebSocket = FakeWebSocket
 globalThis.document = {
@@ -158,7 +166,7 @@ const ctx = {
     retainInfo: (id) => ({ getSnapshot: () => ({ retainedBy: { mainView: viewed.has(id) ? 1 : 0 } }) })
   },
   uiSession: { sessionStatus: statuses },
-  uiWorkspace: { openSession() {} },
+  uiWorkspace: { openSession(id) { openedSessions.push(id) } },
   slots: { inject() {}, register() { return () => {} } }
 }
 
@@ -176,6 +184,10 @@ check('opens a secure channel', socket.url.startsWith('wss://'), true)
 check('carries the device id', socket.url.includes('deviceId=device-test'), true)
 check('announces focus on connect', socket.sent.at(-1)?.type, 'focus')
 check('reports the current focus state', socket.sent.at(-1)?.focused, false)
+// A tapped push lands on /?dshSession=<id>; this page is the only consumer,
+// so it must open the session and strip the parameter exactly once.
+check('deep link opens the session', openedSessions, ['session-deeplink'])
+check('deep link strips the parameter', calls.find((c) => c.method === 'REPLACE')?.url, '/')
 
 // Focused on the very session being reminded about: stay quiet.
 hasFocus = true
