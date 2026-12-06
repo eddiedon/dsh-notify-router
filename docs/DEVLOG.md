@@ -169,6 +169,8 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 - `sw.js`：notificationclick 先 POST 信箱再走原有 focus/navigate/openWindow。
 - 测试：host 新增信箱三断言（存取一次消费、clear）；client 新增待取消费、列表就绪后打开、恢复覆盖后 reclaimed、URL 到达清信箱，共四条。
 
+**实机验收（当日 20:21，iPhone 后台点通知）**：流水完整呈现 `pending set → deeplink-waiting → deeplink-opened → deeplink-reclaimed`。reclaimed 的出现直接证实了恢复覆盖的判断——openSession 成功后 1.5 秒复查发现视图已被启动恢复夺走，二次纠正生效，用户确认跳转成功。信箱路径（冷启动）本次未触发（URL 参数已到达，页面走直达路径并清了信箱），留待 App 被杀场景自然验证。
+
 ### 2026-12-06 深链三次修复：iOS 会丢 URL 参数，改走宿主 302
 
 第二版（等列表就绪）部署后 iOS 仍不跳，但这次流水给了决定性证据：**一条 `deeplink-*` 记录都没有**，且 `read` 早于 `ws-open` 两秒、全程无 close/open 对——页面只是被 iOS 从挂起中唤醒到前台，从未发生带参数的导航；冷启动时 `openWindow('/?dshSession=…')` 则被 iOS 主屏 App 按 manifest `start_url` 规范化，**查询参数被丢弃**，页面在 `/` 上启动。我重写时还把"没有参数"的静默 return 留下了，导致无法区分"没参数"和"代码没跑"——这层可观测性缺口是我的失误。
