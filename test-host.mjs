@@ -331,23 +331,34 @@ const phoneSub = await post('/api/notify-router/subscribe', {
 })
 check('phone push subscription is accepted', phoneSub.status, 200)
 
-// The icon badge is the number of pushes nobody has looked at: each push
-// adds one, a page that comes to the front on the phone reports them read
-// and it drops to zero. The phone subscription above points at a closed
-// port, so the delivery itself fails, but the count is kept before the send
-// and is what the badge would show.
+// The icon badge counts unread sessions, not pushes: a second push about the
+// same session is still one, a different session makes two. A page that comes
+// to the front on the phone spends them all; a desktop page that reports
+// "looking" spends only the session it is showing. The phone subscription
+// points at a closed port, so delivery fails, but the count is kept first.
 check('unread starts at zero', (await call('/api/notify-router/state')).unread, 0)
 sessionListener(session, turnEnd(7))
 await settle()
 check('a push raises the unread count', (await call('/api/notify-router/state')).unread, 1)
 sessionListener(session, turnEnd(8))
 await settle()
-check('a second push raises it again', (await call('/api/notify-router/state')).unread, 2)
+check('a second push about the same session stays one', (await call('/api/notify-router/state')).unread, 1)
+const other = { ...session, id: 'session-bbbb2222' }
+liveSessions.set(other.id, other)
+sessionListener(other, turnEnd(1))
+await settle()
+check('a push about another session raises it again', (await call('/api/notify-router/state')).unread, 2)
+const looking = await post('/api/notify-router/decision', { deviceId: 'device-desk', sessionId: session.id, reason: 'looking', rang: false })
+check('a looking report is accepted', looking.status, 200)
+const afterLooking = await call('/api/notify-router/state')
+check('looking at one session spends only that one', afterLooking.unread, 1)
+check('the remaining unread session is the other one', afterLooking.unreadSessions, [other.id])
 const staleRead = await post('/api/notify-router/read', { deviceId: 'device-phone', unread: 5 })
-check('a read report never raises the count', staleRead.body.unread, 2)
+check('a read report never raises the count', staleRead.body.unread, 1)
 const read = await post('/api/notify-router/read', { deviceId: 'device-phone', unread: 0 })
 check('a read report clears the count', read.status === 200 && read.body.unread === 0, true)
 check('the cleared count is what the page sees', (await call('/api/notify-router/state')).unread, 0)
+check('the cleared set is empty', (await call('/api/notify-router/state')).unreadSessions, [])
 
 // The mute list lives on the Host: a muted session is silent on every
 // device, and the choice survives a browser change because it is not in

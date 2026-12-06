@@ -64,7 +64,7 @@
 
 ## 五、状态落在哪
 
-- `~/.dsh/profiles/<profile>/notify-router.json`：VAPID 密钥、推送订阅数组（每条含 `endpoint`/`keys`/`mobile`/`createdAt`）、`activeWindowMinutes`、`muted`（静音会话 id 数组，跨设备）、`unread`（图标角标数，推送加一、手机回前台清零）
+- `~/.dsh/profiles/<profile>/notify-router.json`：VAPID 密钥、推送订阅数组（每条含 `endpoint`/`keys`/`mobile`/`createdAt`）、`activeWindowMinutes`、`muted`（静音会话 id 数组，跨设备）、`unreadSessions`（有推送未看的会话 id 数组，角标数 = 它的长度）
 - `~/.dsh/profiles/<profile>/notify-router.log`：**插件自己写的判定流水**，每次 apply 清空重写。排查只看这个文件，不要指望宿主 stdout——我们被它坑过：某次 stdout 突然不再写日志，导致完全失去观测
 
 ## 六、最终判定规则（按顺序）
@@ -140,7 +140,7 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 - 桌面窗口一直聚焦、人却离开（例如远程桌面挂着），与真人无法区分。
 - iOS 后台不保活，App 关掉后只剩推送一条路。
 - 角标只在 **iOS 17+ 的主屏 Web App** 上显示，Safari 标签页里没有图标自然也没有角标；Mac 程序坞 Web App 不显示（系统不支持）。
-- 角标数字是“推出去没人看的条数”，不是按会话算的未读：同一会话推三条就是 3。
+- 读书记录是 DSH 的 `ctx.sessionStatus` 服务在内存里维护的，宿主重启即清零；本插件不接它，角标用自己的 `unreadSessions` 集合。
 - Windows 上 Edge 的通知是否弹横幅取决于系统勿扰/横幅设置，插件管不了。
 - 审批卡片不渲染的真实原因仍未查明（DSH 客户端侧），目前靠 45 秒兜底推送缓解。
 
@@ -151,6 +151,15 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 3. `package.json` 仍是 `private: true`，尚未发布 npm。
 
 ## 十三、改动记录
+
+### 2026-12-06 复盘落地 · 第五批：角标按会话算 + 桌面看过即清
+
+原计划是接官方 `completionUnread`。侦察发现读书记录由 `ctx.sessionStatus` 在**宿主内存**维护，不落盘、重启清零，接过去会让角标在重启后归零，比现状（落盘的 `unread` 整数）还差；而且宿主进程内调 `follow()` 要过 `remoteAccess.allows()` 的会话访问过滤，行为无文档背书。所以改为不接官方服务，解两个真正的问题：
+
+- **角标按会话算。** `store.unread` 整数改为 `store.unreadSessions: string[]` 集合，`unread` 是它的长度。同一会话推三条角标是 1，不再是 3。
+- **桌面看过即清。** 桌面页面在 `handleRing` 判"正在看该会话"时本来就会 POST `/decision` 带 `reason:'looking'`；宿主收到后把该会话从 `unreadSessions` 移除。这正是"桌面看过了，手机角标也清"，用的是插件已有的通道，不碰 DSH 内部。
+- 手机回前台的 `/read` 仍清整个集合；带数字时只保留最新几条，语义不变。
+- 测试：`test-host.mjs` 角标段改为"同会话两条是 1、另一会话是 2、looking 只清单条、read 清全部"，共 12 条断言。
 
 ### 2026-12-06 复盘落地 · 第四批：静音上宿主
 

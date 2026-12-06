@@ -141,11 +141,16 @@ export function apply(ctx, config) {
   if (!Array.isArray(store.muted)) store.muted = []
   store.muted = store.muted.filter((id) => typeof id === 'string')
   /**
-   * Notifications pushed to the phone that nobody has looked at yet. It is
-   * the number the app icon badge shows: every push adds one, a page that
-   * comes to the front on the phone reports them read and it drops to zero.
+   * Sessions with a pushed notification nobody has looked at yet. The count
+   * is what the app icon badge shows. It is a set, not a tally: three pushes
+   * about one session are still one unread session. A page that comes to the
+   * front on the phone, or a desktop page that shows the session in a visible
+   * focused main view, spends the entry for that session.
    */
   if (!Number.isFinite(store.unread)) store.unread = 0
+  if (!Array.isArray(store.unreadSessions)) store.unreadSessions = []
+  store.unreadSessions = store.unreadSessions.filter((id) => typeof id === 'string')
+  store.unread = store.unreadSessions.length
   const saveStore = () => {
     try {
       mkdirSync(dirname(statePath()), { recursive: true })
@@ -173,7 +178,8 @@ export function apply(ctx, config) {
       note('push', { subscriptions: 0, statuses: [], reason: 'no-phone-subscription' })
       return statuses
     }
-    store.unread = Math.min(9999, store.unread + 1)
+    if (!store.unreadSessions.includes(payload.sessionId)) store.unreadSessions.push(payload.sessionId)
+    store.unread = store.unreadSessions.length
     saveStore()
     const withBadge = { ...payload, unread: store.unread }
     for (const subscription of [...targets]) {
@@ -530,6 +536,20 @@ export function apply(ctx, config) {
             audio: typeof body.audio === 'string' ? body.audio : null,
             permission: typeof body.permission === 'string' ? body.permission : null
           })
+          // A page that reports "looking" is a page showing that session in a
+          // visible, focused main view: the person has just read it. The badge
+          // counts pushes nobody has looked at, so this is the moment to spend
+          // it, on any device, without touching DSH's own reading record.
+          if (body.reason === 'looking' && typeof body.sessionId === 'string') {
+            const before = store.unread
+            const index = store.unreadSessions.indexOf(body.sessionId)
+            if (index !== -1) {
+              store.unreadSessions.splice(index, 1)
+              store.unread = store.unreadSessions.length
+              if (store.unread !== before) saveStore()
+              note('read', { device: shortId(body.deviceId), session: shortId(body.sessionId), unread: store.unread, reason: 'looking' })
+            }
+          }
           return json({ ok: true })
         }
       }),
@@ -573,7 +593,12 @@ export function apply(ctx, config) {
           // not turn back the clock on a newer one.
           const before = store.unread
           const reported = Number(body.unread)
-          store.unread = Number.isFinite(reported) ? Math.min(store.unread, Math.max(0, reported)) : 0
+          // A phone page that comes to the front has shown the person every
+          // pushed session; a count that is not zero keeps the newest entries.
+          store.unreadSessions = Number.isFinite(reported) && reported > 0
+            ? store.unreadSessions.slice(-Math.min(store.unreadSessions.length, Math.max(0, reported)))
+            : []
+          store.unread = store.unreadSessions.length
           if (store.unread !== before) saveStore()
           note('read', { device: shortId(body.deviceId), unread: store.unread })
           return json({ ok: true, unread: store.unread })
@@ -655,6 +680,7 @@ export function apply(ctx, config) {
             activeWindowMinutes,
             election: elect(),
             unread: store.unread,
+            unreadSessions: store.unreadSessions,
             subscriptions: store.subscriptions.length,
             muted: store.muted,
             trail: trail.slice(-20),
