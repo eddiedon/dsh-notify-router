@@ -152,6 +152,19 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 
 ## 十三、改动记录
 
+### 2026-12-06 深链三次修复：iOS 会丢 URL 参数，改走宿主 302
+
+第二版（等列表就绪）部署后 iOS 仍不跳，但这次流水给了决定性证据：**一条 `deeplink-*` 记录都没有**，且 `read` 早于 `ws-open` 两秒、全程无 close/open 对——页面只是被 iOS 从挂起中唤醒到前台，从未发生带参数的导航；冷启动时 `openWindow('/?dshSession=…')` 则被 iOS 主屏 App 按 manifest `start_url` 规范化，**查询参数被丢弃**，页面在 `/` 上启动。我重写时还把"没有参数"的静默 return 留下了，导致无法区分"没参数"和"代码没跑"——这层可观测性缺口是我的失误。
+
+修复两层：
+
+- `index.js`：新增 `GET /api/notify-router/open?session=<id>`，发 **302** 到 `/?dshSession=<id>`。真实 HTTP 重定向 iOS 不会规范化掉，冷启动和后台恢复两条路都成立。
+- `sw.js` `targetUrl()`：改为指向这条 open 路由而不是带参数的页面本身。
+- `client.js`：恢复 `deeplink-none` 上报（每页加载一条，用于区分"没参数"和"旧缓存"）。
+- `test-host.mjs`：新增三条断言（302、location 带 id、无 id 落首页）。
+
+诊断期间的决策记录：第二次实机失败后曾怀疑 `navigate()` 在 iOS 上开新 client 上下文导致新旧页面竞争——后经流水与 opensession-recon 取证否定，真正根因是 `openSession` 同步调用的前置条件（见上一条）加 iOS 的 URL 规范化。
+
 ### 2026-12-06 深链二次修复：等会话列表就绪再打开
 
 第一批修完深链后 iOS 实机仍不跳。根因不是 iOS，是**调用时机**：`ctx.uiWorkspace.openSession()` 是同步的，有两个前提在 `apply()` 里几乎必然不满足——①`uiWorkspace` 服务可能还没注册（插件 apply 顺序官方明文不保证，`dsh-client-ui-workspace/src/client/index.ts:141-150`）；②会话列表还没拉到时 `sessions.retain` 直接抛 `unknown session`（`dsh-api-session-controller/src/client/sessions/manager.ts:143-147`）。两个异常都被我第一版的 `try/catch` 吞掉，所以什么都没发生。桌面"有时能跳"是列表有缓存、id 已在 `summaries` 里。

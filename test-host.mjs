@@ -331,6 +331,15 @@ const phoneSub = await post('/api/notify-router/subscribe', {
 })
 check('phone push subscription is accepted', phoneSub.status, 200)
 
+// iOS strips the query string from a URL it opens, so the worker targets this
+// route and the redirect is what actually carries the session id to the page.
+const openRoute = routes.get('/api/notify-router/open|GET')
+const redirect = await openRoute.fetch(new Request('http://localhost/api/notify-router/open?session=session-zzz999', { method: 'GET' }))
+check('the open route redirects', redirect.status, 302)
+check('the redirect carries the session id', redirect.headers.get('location'), '/?dshSession=session-zzz999')
+const bare = await openRoute.fetch(new Request('http://localhost/api/notify-router/open', { method: 'GET' }))
+check('a redirect without an id lands on home', bare.headers.get('location'), '/')
+
 // The icon badge counts unread sessions, not pushes: a second push about the
 // same session is still one, a different session makes two. A page that comes
 // to the front on the phone spends them all; a desktop page that reports

@@ -13,7 +13,10 @@ function targetUrl(sessionId) {
   // parameter). The name was inherited from a community plugin that used to
   // do the same on this profile; once that plugin was removed the link went
   // dead until the consumer moved here.
-  const path = sessionId === '' ? '/' : `/?dshSession=${encodeURIComponent(sessionId)}`
+  // iOS strips the query string from a URL it opens (it normalizes against
+  // the manifest start_url), so the worker aims at a Host route whose 302
+  // redirect carries the id instead of at the parameterized page itself.
+  const path = sessionId === '' ? '/' : `/api/notify-router/open?session=${encodeURIComponent(sessionId)}`
   return new URL(path, self.location.origin).href
 }
 

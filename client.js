@@ -331,7 +331,16 @@ window.__ModuleLoader__.load({
       const openFromDeepLink = () => {
         const url = new URL(window.location.href)
         const sessionId = url.searchParams.get('dshSession')
-        if (sessionId === null || sessionId === '') return
+        if (sessionId === null || sessionId === '') {
+          // Without a report here, a silent page is indistinguishable from an
+          // old cached bundle; the trail is the only window on the device.
+          fetch(DECISION, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ deviceId, reason: 'deeplink-none' })
+          }).catch(() => {})
+          return
+        }
         url.searchParams.delete('dshSession')
         window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
         const report = (outcome) => fetch(DECISION, {

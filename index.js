@@ -25,6 +25,7 @@ const ROUTES = {
   decision: '/api/notify-router/decision',
   read: '/api/notify-router/read',
   mute: '/api/notify-router/mute',
+  open: '/api/notify-router/open',
   pushKey: '/api/notify-router/push-key',
   subscribe: '/api/notify-router/subscribe',
   worker: '/api/notify-router/sw.js',
@@ -635,6 +636,20 @@ export function apply(ctx, config) {
             'cache-control': 'no-store'
           }
         })
+      }),
+      ctx.connection.fetch.register({
+        path: ROUTES.open,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: (request) => {
+          const url = new URL(request.url)
+          const sessionId = url.searchParams.get('session') ?? ''
+          // iOS home-screen apps normalize an opened URL against the
+          // manifest start_url and drop its query string, so the worker
+          // opens this route instead and the redirect carries the id.
+          const target = sessionId === '' ? '/' : `/?dshSession=${encodeURIComponent(sessionId)}`
+          return new Response(null, { status: 302, headers: { location: target } })
+        }
       }),
       ctx.connection.fetch.register({
         path: ROUTES.subscribe,
