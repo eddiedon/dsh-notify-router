@@ -41,4 +41,3 @@ The decision trail is written to `notify-router.log` next to the profile state f
 - A browser that keeps a window focused on an unattended machine (for example over remote desktop) is indistinguishable from a person sitting there.
 - iOS suspends the page socket in the background, so the phone never holds the desk seat; it is only the push target.
 - A phone left open on a desk counts as "active", which can mask a desktop that is actually in use.
-- Mute lists are stored per browser.

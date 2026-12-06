@@ -311,10 +311,9 @@ export function apply(ctx, config) {
       // Approvals are recorded as session events, so the Host can announce one
       // without any page being open — which is the case that used to be silent.
       if (event?.type === 'approval/asked') {
-        // Same key a page's attention report uses, so a Host that learns about
-        // the approval from the session log and a page that reports it at the
-        // same moment still produce exactly one reminder.
-        if (dedupe(`${sessionId}:approval`, 5000)) return
+        // The same approval can be asked again after it is decided, or arrive
+        // twice from a replayed log; one reminder per half minute is enough.
+        if (dedupe(`${sessionId}:approval`, 30000)) return
         const tool = String(event.data?.toolName ?? '')
         const reason = String(event.data?.reason ?? '')
         const body = (reason !== '' ? reason : tool).replace(/\s+/g, ' ').trim()
@@ -361,9 +360,10 @@ export function apply(ctx, config) {
   }, 'notify-router: session events')
 
   /**
-   * Approval and question requests are raised by the page that sees them, then
-   * decided here: the page knows what is being asked, the Host knows who is at
-   * the desk.
+   * A question request is raised by the page that sees it, then decided here:
+   * the page knows what is being asked, the Host knows who is at the desk.
+   * Approvals do not travel this path; the Host reads them from the session
+   * log itself.
    */
   const onAttention = (page, message) => {
     const sessionId = typeof message.sessionId === 'string' ? message.sessionId : ''
@@ -372,14 +372,14 @@ export function apply(ctx, config) {
     // the decider and checks the session header itself: a page whose list has
     // not caught up, or an older page, must not make a subagent's question ring.
     if (isSubagent(ctx.sessions?.get(sessionId))) return
-    const kind = message.kind === 'approval' ? 'approval' : 'question'
+    const kind = 'question'
     // Two pages can see the same pending interaction a moment apart; the inner
     // key is not stable across them, so a short window per session and kind is
     // what actually collapses the duplicate.
     if (dedupe(`${sessionId}:${kind}`, 5000)) return
     deliver({
       kind,
-      title: kind === 'approval' ? '等待审批' : '等待回答',
+      title: '等待回答',
       body: typeof message.body === 'string' ? message.body.slice(0, 180) : '',
       sessionId
     })

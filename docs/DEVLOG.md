@@ -9,7 +9,7 @@
 
 ## 一、它解决什么问题
 
-DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网 iOS、外网 iOS、外网 Mac），每个打开页面的浏览器都是一个独立的“设备”。
+实际使用的设备是三台：本机（Windows）、Mac、iPhone，各自通过同一入口访问，每个打开页面的浏览器都是一个独立的"设备"。外网 Windows Edge 也用过，但不是常驻的一端。
 
 原始需求只有一句：**通知跟人走**。用的人在哪台设备上，就通知哪台；页面正被聚焦且正看着该会话时不要打扰；人离开了才推到手机。另外，**需要人动手的阻塞性事件（审批、等待回答）必须把人叫到**，开了自动审批的不需要。
 
@@ -39,7 +39,7 @@ DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网
 **页面 → 宿主**
 
 - `{type:'focus', focused:boolean, visible:boolean}` — 连上时立刻发一次，之后在 focus/blur/visibilitychange 时发
-- `{type:'attention', kind:'approval'|'question', key, sessionId, body}` — 页面上报了“等待审批 / 等待回答”。不带标题：宿主只定事件标签，会话名由显示它的页面补（见下）。宿主收到后用 `ctx.sessions.get(sessionId).header.origin` 复核，子代理会话的一律丢弃
+- `{type:'attention', kind:'question', key, sessionId, body}` — 页面上报了"等待回答"。不带标题：宿主只定事件标签，会话名由显示它的页面补（见下）。宿主收到后用 `ctx.sessions.get(sessionId).header.origin` 复核，子代理会话的一律丢弃。审批不走这条路：宿主自己从会话事件读。
 
 **宿主 → 页面**
 
@@ -79,7 +79,7 @@ DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网
 
 **事件来源**：审批来自会话事件 `approval/asked` / `approval/decided`，所以页面全关也能发现；等待回答没有对应的会话事件，只能由看到它的页面 `attention` 上报。
 
-**静默项**：子代理会话（只认 `session.header.origin === 'subagent'`）、`aborted` / `blocked` / `forked` 的回合、同一 `会话+轮次` 60 秒内重复、同一 `会话+approval` 5 秒内重复。子代理检查放在 `session/event` 处理器的最顶部，它的任何事件都不进提醒逻辑；页面 `attention` 上报路径在宿主侧也用同一判法复核一遍。`max-tokens` 回合不静默，但标签是「回复截断」而不是「回复完成」。
+**静默项**：子代理会话（只认 `session.header.origin === 'subagent'`）、`aborted` / `blocked` / `forked` 的回合、同一 `会话+轮次` 60 秒内重复、同一 `会话+approval` 30 秒内重复。子代理检查放在 `session/event` 处理器的最顶部，它的任何事件都不进提醒逻辑；页面 `attention` 上报路径在宿主侧也用同一判法复核一遍。`max-tokens` 回合不静默，但标签是「回复截断」而不是「回复完成」。
 
 ## 七、踩过的坑（别重犯）
 
@@ -89,11 +89,11 @@ DSH 有六种访问途径（本机、局域网 Mac、外网 Win Edge、局域网
 
 **“页面聚焦”不等于“看得见卡片”。** 曾经因为这条误解，审批卡片没渲染出来、声音也被抑制，回合卡了七分钟。所以阻塞事件强制发声，并且 45 秒兜底再叫一次。
 
-**`document.hasFocus()` 会抖。** iOS 上卡片弹出抢焦点会造成 1-2 秒的失焦假象，我们因此误推过。手机是否在前台改用 `visibilityState === 'visible'`，桌面仍用焦点（桌面的“可见”几乎恒为 true，区分不了前后台）。
+**`document.hasFocus()` 会抖。** iOS 上卡片弹出抢焦点会造成 1-2 秒的失焦假象，我们因此误推过。手机是否在前台改用 `visibilityState === 'visible'`，桌面仍用焦点（桌面的"可见"几乎恒为 true，区分不了前后台）。
 
-**iPad 和 Mac 的 UA 一样**（默认“请求桌面网站”都是 `Macintosh`），分不出来，所以 iPad 被归为桌面。用户已不用 iPad，暂不处理；真要分，判据是 `Macintosh` 且 `navigator.maxTouchPoints > 1`。
+**`?dshSession=` 不是 DSH 的深链。** 见"改动记录"第一批：官方客户端从不读这个参数，它曾经由一个社区插件消费，那个插件卸掉后链接就落空了。消费方现在是本插件的 `client.js`。
 
-**推送只给手机。** 桌面页面自己能响，给它注册推送只会在手机订阅失效后变成“同一件事推两遍”。现在客户端按钮拦一层、宿主 `subscribe` 再拦一层（`mobile !== true` → 400），分发时也只认 `mobile === true`。
+**推送只给手机。** 桌面页面自己能响，给它注册推送只会在手机订阅失效后变成"同一件事推两遍"。现在客户端按钮拦一层、宿主 `subscribe` 再拦一层（`mobile !== true` → 400），分发时也只认 `mobile === true`。
 
 **页面连接会卡在“正在连接”。** 一个既不 open 也不 close 的尝试会让重连循环停摆，现在有 10 秒超时强制放弃重试。
 
@@ -147,10 +147,16 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 
 1. 复现审批卡片不渲染时，抓 F12 Console 的报错，定位到 DSH 审批组件。
 2. 设置页把每条设备和订阅标出可读来源（UA 摘要），现在只有随机 deviceId。
-3. 若将来需要，给 iPad 加 `maxTouchPoints` 判据归入手机档。
-4. `package.json` 仍是 `private: true`，尚未发布 npm。
+3. `package.json` 仍是 `private: true`，尚未发布 npm。
 
 ## 十三、改动记录
+
+### 2026-12-06 复盘落地 · 第二批：清理与降噪
+
+- **审批只走一条路。** 宿主本来就从 `approval/asked` 会话事件识别审批，页面又从 `pendingInteraction` 上报一遍，两条路靠 5 秒去重合并。宿主和页面总是一起更新，不存在版本错配，双路径只是多一处要维护的地方。现在 `client.js` 的 `watchPending` 只上报 `kind === 'question'`（问题没有会话事件，只能由页面上报），`index.js` 的 `onAttention` 删掉 approval 分支。
+- **审批去重 5 秒 → 30 秒。** 流水里出现过同一会话 24 秒内审批响 4 次，都是重复上报。去重键不变，窗口放宽。
+- 测试：`test-client.mjs` 新增两条用例（审批类交互不由页面上报；所有 attention 上报都是 question）。`test-host.mjs` 的 attention 用例本来就只用 question，不受影响。
+- 文档：README 与 DEVLOG 的设备叙述从"六种访问途径"改为实际三台（本机 / Mac / iPhone）；删 iPad 的 UA 坑和对应待办；`attention` 协议改为 `kind:'question'` 单值；DETAIL 的"静音列表不跨设备"限制先撤，第四批会把它真正解决。
 
 ### 2026-12-06 复盘落地 · 第一批：修深链 + 清死文件
 

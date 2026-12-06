@@ -261,6 +261,18 @@ check('no attention for a subagent', attention.some((m) => m.sessionId === 's2')
 check('attention for a side conversation', attention.some((m) => m.sessionId === 's3'), true)
 check('attention carries no title', attention.find((m) => m.sessionId === 's3')?.title, undefined)
 
+// An approval reaches the Host through the session log, not through the page;
+// reporting it here as well would need a cross-path dedupe to avoid a double ring.
+const approvalBefore = socket.sent.filter((m) => m.type === 'attention').length
+statuses.set(new Map([
+  ['s1', { pendingInteraction: { kind: 'approval', key: 'a1', toolName: 'pwsh' } }],
+  ['s3', { pendingInteraction: { kind: 'question', key: 'q-side', questions: [{ question: '继续吗？' }] } }]
+]))
+await tick()
+const approvalAttention = socket.sent.filter((m) => m.type === 'attention').slice(approvalBefore)
+check('an approval is not reported by the page', approvalAttention.some((m) => m.sessionId === 's1'), false)
+check('every attention report is a question', approvalAttention.every((m) => m.kind === 'question'), true)
+
 // Losing the channel must not crash the page; it reconnects on its own.
 const beforeReconnect = FakeWebSocket.instances.length
 socket.close()

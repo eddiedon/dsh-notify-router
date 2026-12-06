@@ -484,20 +484,17 @@ window.__ModuleLoader__.load({
           if (subagents.has(id)) continue
           const status = [...ctx.uiSession.sessionStatus.getSnapshot()].find(([sid]) => sid === id)?.[1]
           const interaction = status?.pendingInteraction
-          // Approvals are also recorded as `approval/asked` session events and
-          // the Host prefers those. Reporting them here as well costs nothing:
-          // both paths carry the same dedupe key, so whichever arrives first
-          // rings and the other is dropped within five seconds. That keeps an
-          // older Host working with a newer page, and the reverse.
-          const approval = interaction?.kind === 'approval'
-          const detail = approval
-            ? (interaction?.toolName ?? '等待审批')
-            : (interaction?.questions?.[0]?.question ?? '等待回答')
+          // Approvals are recorded as `approval/asked` session events, which the
+          // Host reads on its own; a question has no such event, so only a
+          // question is worth reporting from here. Reporting both used to need
+          // a cross-path dedupe to keep one approval from ringing twice.
+          if (interaction?.kind !== 'question') continue
+          const detail = interaction?.questions?.[0]?.question ?? '等待回答'
           // The Host derives the label from the kind and the page adds the
           // session name when it shows the reminder, so no title travels here.
           send({
             type: 'attention',
-            kind: approval ? 'approval' : 'question',
+            kind: 'question',
             key,
             sessionId: id,
             body: truncate(detail, 180)
