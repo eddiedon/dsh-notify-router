@@ -95,6 +95,15 @@ window.__ModuleLoader__.load({
       let reconnectTimer = null
       let reconnectDelay = 1000
       let connecting = false
+      /**
+       * Generation guard for the reconnect state machine. Every open attempt
+       * takes a fresh id, and only handlers of the current attempt may touch
+       * the shared state — a stale socket's close event (e.g. one that arrives
+       * after iOS resumes a suspended page and a newer attempt has already
+       * connected) used to reset `connecting` and schedule a duplicate
+       * connection.
+       */
+      let attemptId = 0
       const pendingTimers = new Set()
       const statusListeners = new Set()
       let status = '未连接'
@@ -289,8 +298,10 @@ window.__ModuleLoader__.load({
 
       const open = () => {
         if (connecting) return
+        if (socket !== null && (socket.readyState === 0 || socket.readyState === 1)) return
         connecting = true
         reconnectTimer = null
+        const attempt = ++attemptId
         let next
         try {
           const url = new URL(WS_PATH, window.location.href)
@@ -307,11 +318,17 @@ window.__ModuleLoader__.load({
         // A connection attempt that neither opens nor fails would leave the
         // reconnect loop stuck on `connecting`; give it ten seconds and retry.
         const attemptTimer = setTimeout(() => {
-          if (next.readyState === 0) {
+          if (attempt === attemptId && next.readyState === 0) {
             try { next.close() } catch {}
           }
         }, 10000)
         next.addEventListener('open', () => {
+          if (attempt !== attemptId || socket !== next) {
+            // Superseded by a newer attempt: this socket must not report
+            // presence or be treated as the live connection.
+            try { next.close() } catch {}
+            return
+          }
           clearTimeout(attemptTimer)
           connecting = false
           reconnectDelay = 1000
@@ -335,9 +352,9 @@ window.__ModuleLoader__.load({
           }
         })
         next.addEventListener('close', () => {
+          if (attempt !== attemptId || socket !== next) return
           clearTimeout(attemptTimer)
           connecting = false
-          if (socket === next) socket = null
           setStatus('重连中')
           schedule()
         })
