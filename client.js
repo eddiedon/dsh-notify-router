@@ -785,7 +785,7 @@ window.__ModuleLoader__.load({
               ? `没有设备在场（${state.election.reason ?? '未知'}）`
               : `交给 ${String(state.election.deviceId ?? state.election.device).slice(0, 8)}…（${state.election.reason ?? '未知'}）`)
         return React.createElement('div', { style: { display: 'grid', gap: '12px', padding: '16px' } },
-          React.createElement('div', { style: { opacity: 0.8 } }, '宿主每四秒 ping 一次这条连接，连续两次没有回应就判定设备已离开；在场的那台会直接收到提醒，不在场时改推手机。锁屏判定：Chromium 页面在授权后直接上报系统锁屏状态；Safari 无此接口，锁屏约一分钟内断开连接，同样按离开处理。'),
+          React.createElement('div', { style: { opacity: 0.8 } }, '宿主每四秒 ping 一次这条连接，连续两次没有回应就判定设备已离开；在场的那台会直接收到提醒，不在场时改推手机。锁屏判定：Chromium 页面在授权后直接上报系统锁屏状态；Safari 无此接口，连接活着就算在场，合盖或入睡后连接断开即按离开处理。'),
           row('本机设备', deviceId),
           row('通道', channel),
           row('当前选举', verdictText),

@@ -9,7 +9,8 @@
  *
  * The Host is the only decider: it picks the page that most recently held
  * focus, sends it a `ring` message, and pushes the phone when no desktop page
- * is present or the phone was in use more recently than any desk.
+ * is present. A page counts as present when its socket is up and its platform's
+ * lock fact says the screen is not locked.
  */
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -112,9 +113,6 @@ export function apply(ctx, config) {
   /** Monotonic order of focus reports, so two reports in the same millisecond still rank. */
   let focusSequence = 0
   /**
-   * When the phone page was last in the foreground. Kept outside the page
-   * records so it survives the socket closing when iOS suspends the app.
-   */
   /** Approvals asked and not yet decided, with the payload used to announce them. */
   const pendingApprovals = new Map()
 
