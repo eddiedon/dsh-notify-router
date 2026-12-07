@@ -207,21 +207,30 @@ export function apply(ctx, config) {
    */
   function elect() {
     const at = now()
+    // Per device, only the most recently active socket may hold the desk seat.
+    // Keyed per socket elsewhere on purpose (two tabs are two surfaces), but a
+    // fresh reconnect from the same browser must supersede whatever older
+    // socket a suspend or an unclean close left behind — otherwise a stale
+    // connection keeps holding the seat on a machine everyone has left.
+    const newestPerDevice = new Map()
+    for (const [id, page] of pages) {
+      if (page.mobile) continue
+      const seated = newestPerDevice.get(page.deviceId)
+      if (seated === undefined || page.lastSeenAt >= seated.page.lastSeenAt) {
+        newestPerDevice.set(page.deviceId, { id, page })
+      }
+    }
     let bestId = null
     let best = null
-    for (const [id, page] of pages) {
-      // A phone cannot show page notifications, so it never holds the desk
-      // seat; it is only the push target.
-      if (page.mobile) continue
+    for (const { id, page } of newestPerDevice.values()) {
       // A direct lock report wins: unlocked means the person is at the machine
       // even when this page is hidden behind other windows.
       if (page.screen === 'locked') continue
       if (page.lockVia !== 'link' && page.screen !== 'unlocked') {
-        // No lock signal (unauthorized Chromium, or an old client): the old
+        // No lock signal (denied permission, or an old client): the old
         // two-signal reading is the only lock evidence available. Win+L sends
-        // focus:false and hides the page at once. lastVisibleAt guards a page
-        // that never reported visibility from being dropped on a false read.
-        if (!page.focused && !page.visible && page.lastVisibleAt !== 0) continue
+        // focus:false and hides the page at once.
+        if (!page.focused && !page.visible) continue
       }
       if (best === null || page.lastFocusSeq > best.lastFocusSeq) {
         bestId = id
@@ -229,7 +238,7 @@ export function apply(ctx, config) {
       }
     }
     if (best === null) {
-      const hasDesk = [...pages.values()].some((page) => !page.mobile)
+      const hasDesk = newestPerDevice.size > 0
       return { device: null, reason: hasDesk ? 'locked' : 'no-device' }
     }
     return {
