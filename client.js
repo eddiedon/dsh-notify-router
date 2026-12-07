@@ -116,8 +116,52 @@ window.__ModuleLoader__.load({
       const focusedNow = () => typeof document !== 'undefined' && document.hasFocus()
       const visibleNow = () => typeof document !== 'undefined' && document.visibilityState === 'visible'
 
+      /**
+       * Lock reporting differs by engine. Chromium exposes the OS lock state
+       * through Idle Detection (the permission needs one user activation and
+       * is normally remembered); WebKit has no equivalent, but on macOS a lock
+       * kills the socket within a minute, so there the live link itself is the
+       * Host's "not locked" signal and focus and visibility never exclude the
+       * page.
+       */
+      const lockVia = typeof window !== 'undefined' && 'IdleDetector' in window ? 'detector' : 'link'
+      let screenState = null
+
       /** The socket itself carries presence; a message is the report. */
-      const sendFocus = () => send({ type: 'focus', focused: focusedNow(), visible: visibleNow() })
+      const sendFocus = () => send({ type: 'focus', focused: focusedNow(), visible: visibleNow(), screen: screenState, lockVia })
+
+      let idleDetector = null
+      const startIdleDetector = async () => {
+        if (idleDetector !== null || typeof window === 'undefined' || !('IdleDetector' in window)) return
+        try {
+          const permission = await IdleDetector.requestPermission()
+          if (permission !== 'granted') return
+          const detector = new IdleDetector({ threshold: 60000 })
+          detector.addEventListener('change', () => {
+            const next = detector.screenState
+            if (next !== screenState) {
+              screenState = next === 'locked' || next === 'unlocked' ? next : screenState
+              sendFocus()
+            }
+          })
+          await detector.start()
+          idleDetector = detector
+          const initial = detector.screenState
+          if (initial === 'locked' || initial === 'unlocked') {
+            screenState = initial
+            sendFocus()
+          }
+        } catch {
+          // Denied or unsupported: screenState stays null and the Host falls
+          // back to the focus+visibility reading.
+        }
+      }
+      // A remembered grant starts without a gesture; otherwise the first tap
+      // supplies the user activation that requestPermission needs.
+      void startIdleDetector()
+      if (typeof window !== 'undefined') {
+        window.addEventListener('pointerdown', () => { void startIdleDetector() }, { once: true })
+      }
 
       /** Display title of one session, falling back to its id. */
       const titleOf = (sessionId) => {
@@ -225,12 +269,16 @@ window.__ModuleLoader__.load({
         // is not the same thing: it stops the turn until someone acts, so it
         // rings even while the page is being watched.
         const blocking = payload.kind === 'approval' || payload.kind === 'question'
-        if (!blocking && focused && isViewing(sessionId)) {
+        const viewing = isViewing(sessionId)
+        if (!blocking && focused && viewing) {
           report(payload, { rang: false, reason: 'looking' })
           return
         }
         const audio = await chime()
-        const shown = focused ? false : show(displayTitle(payload, sessionId), payload.body ?? '', sessionId)
+        // A focused page watching a different session still gets the card: the
+        // chime alone does not say which session finished. Only a page showing
+        // that very session skips the toast — the card is already on screen.
+        const shown = focused && viewing ? false : show(displayTitle(payload, sessionId), payload.body ?? '', sessionId)
         report(payload, {
           rang: audio === 'running' || shown,
           reason: null,
@@ -280,6 +328,11 @@ window.__ModuleLoader__.load({
             return
           }
           if (message?.type === 'ring') void handleRing(message)
+          if (message?.type === 'viewing') {
+            // The Host is about to deliver for this session and asks whether
+            // this page is showing it; the answer decides a phone-side skip.
+            send({ type: 'viewing', requestId: message.requestId, viewing: isViewing(message.sessionId) })
+          }
         })
         next.addEventListener('close', () => {
           clearTimeout(attemptTimer)
@@ -732,7 +785,7 @@ window.__ModuleLoader__.load({
               ? `没有设备在场（${state.election.reason ?? '未知'}）`
               : `交给 ${String(state.election.deviceId ?? state.election.device).slice(0, 8)}…（${state.election.reason ?? '未知'}）`)
         return React.createElement('div', { style: { display: 'grid', gap: '12px', padding: '16px' } },
-          React.createElement('div', { style: { opacity: 0.8 } }, '宿主每四秒 ping 一次这条连接，连续两次没有回应就判定设备已离开；在场的那台会直接收到提醒，不在场时改推手机。'),
+          React.createElement('div', { style: { opacity: 0.8 } }, '宿主每四秒 ping 一次这条连接，连续两次没有回应就判定设备已离开；在场的那台会直接收到提醒，不在场时改推手机。锁屏判定：Chromium 页面在授权后直接上报系统锁屏状态；Safari 无此接口，锁屏约一分钟内断开连接，同样按离开处理。'),
           row('本机设备', deviceId),
           row('通道', channel),
           row('当前选举', verdictText),
@@ -740,7 +793,7 @@ window.__ModuleLoader__.load({
           devices.length === 0 ? null : React.createElement('div', { style: { display: 'grid', gap: '4px' } },
             React.createElement('div', { style: { opacity: 0.7 } }, '已连接的页面：'),
             ...devices.map((device, index) => React.createElement('code', { key: `${device.id}-${String(index)}`, style: { wordBreak: 'break-all' } },
-              `${device.id.slice(0, 8)}… ${device.mobile ? '手机' : '桌面'} 聚焦=${device.focused ? '是' : '否'} 静默=${device.idleMs === null ? '从未聚焦' : `${String(Math.round(device.idleMs / 1000))} 秒`}`))),
+              `${device.id.slice(0, 8)}… ${device.mobile ? '手机' : '桌面'} 聚焦=${device.focused ? '是' : '否'} 锁屏=${device.screen === 'locked' ? '是' : device.screen === 'unlocked' ? '否' : '未知'} 静默=${device.idleMs === null ? '从未聚焦' : `${String(Math.round(device.idleMs / 1000))} 秒`}`))),
           trail.length === 0 ? null : React.createElement('div', { style: { display: 'grid', gap: '4px' } },
             React.createElement('div', { style: { opacity: 0.7 } }, '最近的判定：'),
             ...trail.map((entry, index) => React.createElement('code', { key: `${entry.at}-${String(index)}`, style: { wordBreak: 'break-all' } },

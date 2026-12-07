@@ -115,7 +115,6 @@ export function apply(ctx, config) {
    * When the phone page was last in the foreground. Kept outside the page
    * records so it survives the socket closing when iOS suspends the app.
    */
-  let lastMobileActivityAt = 0
   /** Approvals asked and not yet decided, with the payload used to announce them. */
   const pendingApprovals = new Map()
 
@@ -197,13 +196,16 @@ export function apply(ctx, config) {
   }
 
   /**
-   * The page that should ring. Presence is two facts: the socket is up, and
-   * the screen is not locked. A lock takes focus and visibility together, and
-   * on a machine that locks itself whenever the person leaves, that is the
-   * whole of "nobody is here" — no grace window. Switching to another window
-   * only takes focus; the page stays visible, so the person is still at the
-   * desk and the page stays in the election. Among the pages left, the most
-   * recently focused one rings.
+   * The page that should ring. Presence is the live socket plus a lock fact,
+   * and the fact differs by platform. Chromium pages report the OS lock state
+   * through Idle Detection once granted: locked is out, unlocked is in even
+   * when the window is minimized or fully covered. WebKit pages have no such
+   * API, but a macOS lock kills their socket within a minute (verified on
+   * 2026-12-07), so there the live link itself is the "not locked" fact and
+   * focus and visibility never exclude the page. Pages with neither signal
+   * fall back to the old reading: focus and visibility lost together is
+   * treated as a lock. Among the pages left, the most recently focused one
+   * rings.
    */
   function elect() {
     const at = now()
@@ -213,17 +215,24 @@ export function apply(ctx, config) {
       // A phone cannot show page notifications, so it never holds the desk
       // seat; it is only the push target.
       if (page.mobile) continue
-      // Locked: verified on Edge, Win+L sends focus:false and the page goes
-      // hidden at once. lastVisibleAt guards a page that never reported
-      // visibility (an old client) from being dropped on a false reading.
-      if (!page.focused && !page.visible && page.lastVisibleAt !== 0) continue
+      // A direct lock report wins: unlocked means the person is at the machine
+      // even when this page is hidden behind other windows.
+      if (page.screen === 'locked') continue
+      if (page.lockVia !== 'link' && page.screen !== 'unlocked') {
+        // No lock signal (unauthorized Chromium, or an old client): the old
+        // two-signal reading is the only lock evidence available. Win+L sends
+        // focus:false and hides the page at once. lastVisibleAt guards a page
+        // that never reported visibility from being dropped on a false read.
+        if (!page.focused && !page.visible && page.lastVisibleAt !== 0) continue
+      }
       if (best === null || page.lastFocusSeq > best.lastFocusSeq) {
         bestId = id
         best = page
       }
     }
     if (best === null) {
-      return { device: null, reason: pages.size === 0 ? 'no-device' : 'locked' }
+      const hasDesk = [...pages.values()].some((page) => !page.mobile)
+      return { device: null, reason: hasDesk ? 'locked' : 'no-device' }
     }
     return {
       device: bestId,
@@ -234,25 +243,48 @@ export function apply(ctx, config) {
     }
   }
 
-  /** True while a phone page is itself in the foreground, so a push would be noise. */
-  function phoneInFront() {
+  /** Pending "is the phone looking at this session?" answers, by request id. */
+  const viewingQueries = new Map()
+  /** How long a phone page gets to answer before the delivery just proceeds. */
+  const VIEWING_ANSWER_MS = 600
+
+  /**
+   * True while a phone page is in the foreground showing exactly this session:
+   * the card is already on its screen. The visible phone pages are asked
+   * directly rather than trusting a cached report, so switching sessions inside
+   * the app is never stale. Silence counts as "not viewing" — over-delivering
+   * beats dropping a notice.
+   */
+  async function phoneViewingSession(sessionId) {
+    const asked = []
     for (const page of pages.values()) {
-      if (!page.mobile) continue
-      // A phone page in the background is suspended and its socket drops, so
-      // a connected page that reports visible is in the foreground right now.
-      if (page.visible) return true
+      if (!page.mobile || !page.visible) continue
+      if (page.socket.readyState !== WebSocket.OPEN) continue
+      asked.push(new Promise((resolve) => {
+        const requestId = randomUUID()
+        viewingQueries.set(requestId, (viewing) => resolve(viewing === true))
+        setTimeout(() => {
+          if (viewingQueries.delete(requestId)) resolve(false)
+        }, VIEWING_ANSWER_MS)
+        try {
+          page.socket.send(JSON.stringify({ type: 'viewing', requestId, sessionId }))
+        } catch {
+          if (viewingQueries.delete(requestId)) resolve(false)
+        }
+      }))
     }
-    return false
+    if (asked.length === 0) return false
+    const answers = await Promise.all(asked)
+    return answers.some((viewing) => viewing === true)
   }
 
   /**
    * Single decision point: ring the elected page over its socket, otherwise
    * push the phone. Returns how the event was delivered, for the log.
    */
-  function deliver(payload, options = {}) {
+  async function deliver(payload, options = {}) {
     const verdict = elect()
     const desk = verdict.device === null ? null : pages.get(verdict.device)
-    const deskAt = desk === undefined || desk === null ? 0 : desk.lastFocusAt
 
     // A muted session is silent everywhere; the page used to decide this on
     // its own, which left a mute on one browser unknown to every other.
@@ -262,33 +294,31 @@ export function apply(ctx, config) {
     }
     // A phone page in the foreground is the screen being looked at, so nothing
     // else needs to ring: the card or the reply is already in front of them.
-    if (phoneInFront() && options.force !== true) {
-      note('skip', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'phone-in-front' })
+    if (options.force !== true && await phoneViewingSession(payload.sessionId)) {
+      note('skip', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'phone-viewing' })
       return 'skip'
     }
-    // The phone was in front more recently than any desktop page was focused:
-    // the person is holding it, so follow them there instead of ringing a desk
-    // they already walked away from.
-    if (lastMobileActivityAt > deskAt) {
-      note('push-start', { kind: payload.kind, session: shortId(payload.sessionId), reason: 'phone-newer' })
+    if (verdict.device === null) {
+      // No desk page survived the election: every desktop is locked or
+      // offline, so the phone is the only target left. The real reason goes in
+      // the log rather than a borrowed one.
+      note('push-start', { kind: payload.kind, session: shortId(payload.sessionId), reason: verdict.reason })
       void pushAll({ title: payload.title, body: payload.body, sessionId: payload.sessionId })
       return 'push'
     }
-    if (verdict.device !== null) {
-      const page = desk
-      if (page !== undefined && page.socket.readyState === WebSocket.OPEN) {
-        try {
-          page.socket.send(JSON.stringify({ type: 'ring', ...payload, sentAt: now() }))
-          note('ring', {
-            device: shortId(page.deviceId),
-            kind: payload.kind,
-            session: shortId(payload.sessionId),
-            reason: verdict.reason
-          })
-          return 'socket'
-        } catch (error) {
-          note('ring-error', { message: String(error) })
-        }
+    const page = desk
+    if (page !== undefined && page.socket.readyState === WebSocket.OPEN) {
+      try {
+        page.socket.send(JSON.stringify({ type: 'ring', ...payload, sentAt: now() }))
+        note('ring', {
+          device: shortId(page.deviceId),
+          kind: payload.kind,
+          session: shortId(payload.sessionId),
+          reason: verdict.reason
+        })
+        return 'socket'
+      } catch (error) {
+        note('ring-error', { message: String(error) })
       }
     }
     note('push-start', { kind: payload.kind, session: shortId(payload.sessionId), reason: verdict.reason })
@@ -422,6 +452,8 @@ export function apply(ctx, config) {
       socket,
       focused: false,
       visible: false,
+      screen: null,
+      lockVia: null,
       lastFocusAt: 0,
       lastVisibleAt: 0,
       lastFocusSeq: 0,
@@ -447,12 +479,25 @@ export function apply(ctx, config) {
           note('focus', { device: shortId(deviceId), focused, open: pages.size })
         }
         page.focused = focused
-        page.visible = message.visible === true
+        const visible = message.visible === true
+        if (page.visible !== visible) {
+          // Visibility is the one signal today's Mac/Edge cases turned on; it
+          // used to be the only state that never reached the log.
+          note('visibility', { device: shortId(deviceId), visible, open: pages.size })
+        }
+        page.visible = visible
+        page.screen = message.screen === 'locked' || message.screen === 'unlocked' ? message.screen : page.screen
+        if (message.lockVia === 'detector' || message.lockVia === 'link') page.lockVia = message.lockVia
         if (page.visible) page.lastVisibleAt = now()
         if (focused) page.lastFocusAt = now()
-        if (page.mobile && (focused || page.visible)) lastMobileActivityAt = now()
       } else if (message?.type === 'attention') {
         onAttention(page, message)
+      } else if (message?.type === 'viewing') {
+        const answer = viewingQueries.get(message.requestId)
+        if (answer !== undefined) {
+          viewingQueries.delete(message.requestId)
+          answer(message.viewing === true)
+        }
       }
     })
     socket.on('pong', () => {
@@ -742,6 +787,7 @@ export function apply(ctx, config) {
               mobile: page.mobile,
               focused: page.focused,
               visible: page.visible,
+              screen: page.screen,
               idleMs: page.lastFocusAt === 0 ? null : at - page.lastFocusAt,
               seenMs: at - page.lastSeenAt
             }))

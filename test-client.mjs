@@ -289,6 +289,17 @@ socket.receive({ type: 'ring', kind: 'done', title: '回复完成', body: 'hi', 
 await tick()
 check('rings for a session out of view', audioStates.length >= 1, true)
 
+// Focused here but watching a different session: the tone rings and the system
+// notification still shows, because the chime alone does not say which session
+// finished.
+hasFocus = true
+viewed.add('s1')
+const focusedOtherBefore = notifications.length
+socket.receive({ type: 'ring', kind: 'done', title: '回复完成', body: 'hi', sessionId: 's3' })
+await tick()
+check('focused on another session still shows the card', notifications.length, focusedOtherBefore + 1)
+viewed.clear()
+
 // Window in the background: tone plus a system notification.
 hasFocus = false
 visibleState = 'hidden'

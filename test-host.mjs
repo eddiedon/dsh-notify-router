@@ -76,10 +76,19 @@ const openPage = (deviceId, mobile = false) => new Promise((resolve, reject) => 
   const url = `ws://127.0.0.1:${port}/api/notify-router/ws?deviceId=${deviceId}${mobile ? '&mobile=1' : ''}`
   const ws = new WebSocket(url)
   const rings = []
-  ws.on('message', (raw) => rings.push(JSON.parse(String(raw))))
+  const state = { viewingSession: null }
+  ws.on('message', (raw) => {
+    const message = JSON.parse(String(raw))
+    if (message.type === 'viewing') {
+      ws.send(JSON.stringify({ type: 'viewing', requestId: message.requestId, viewing: state.viewingSession === message.sessionId }))
+      return
+    }
+    rings.push(message)
+  })
   ws.once('open', () => resolve({
     ws,
     rings,
+    state,
     focus: (focused, visible = true) => ws.send(JSON.stringify({ type: 'focus', focused, visible })),
     attention: (message) => ws.send(JSON.stringify({ type: 'attention', ...message })),
     close: () => ws.close()
@@ -231,26 +240,29 @@ for (const page of [a]) page.close()
 await sleep(200)
 const awakePhone = await openPage('device-phone', true)
 await awakePhone.focus(true)
+awakePhone.state.viewingSession = 'session-cccc3333'
 await settle()
 sessionListener({ ...session, id: 'session-cccc3333' }, { type: 'approval/asked', data: { id: 'a3', toolName: 'bash' } })
 await sleep(250)
 const awakeTrail = (await call('/api/notify-router/state')).trail
-check('approval waits while the phone is in front', awakeTrail.some((entry) => entry.type === 'skip' && entry.reason === 'phone-in-front'), true)
+check('approval waits while the phone shows that session', awakeTrail.some((entry) => entry.type === 'skip' && entry.reason === 'phone-viewing'), true)
 check('no push while the phone is in front', awakeTrail.some((entry) => entry.type === 'push-start'), false)
 sessionListener({ ...session, id: 'session-cccc3333' }, { type: 'approval/decided', data: { id: 'a3', outcome: 'allowed-once' } })
 
 // A card taking window focus makes the page report blur for a moment while it
-// stays on screen; that must not be read as the person leaving.
+// stays on screen. Under the per-session rule that detail gates nothing: the
+// delivery rule only cares whether the phone shows THIS session, and it does
+// not — so session dddd is delivered while cccc stays on screen.
 await awakePhone.focus(false, true)
 await settle()
 sessionListener({ ...session, id: 'session-dddd4444' }, { type: 'approval/asked', data: { id: 'a4', toolName: 'bash' } })
 await sleep(250)
 const blurredTrail = (await call('/api/notify-router/state')).trail
-check('a visible phone survives a momentary blur', blurredTrail.filter((entry) => entry.type === 'push-start').length, 0)
+check('a visible phone watching another session is delivered', blurredTrail.some((entry) => entry.type === 'push-start' && entry.kind === 'approval'), true)
 sessionListener({ ...session, id: 'session-dddd4444' }, { type: 'approval/decided', data: { id: 'a4', outcome: 'allowed-once' } })
 
-// The phone was the last screen in use and has just been left: the reminder
-// follows the person there instead of ringing a desktop that is only "recent".
+    // The phone is the only page connected, so there is no desk seat to ring:
+    // the reminder goes to the phone.
 await awakePhone.focus(false, false)
 await settle()
 sessionListener({ ...session, id: 'session-eeee5555' }, { type: 'approval/asked', data: { id: 'a5', toolName: 'bash' } })
@@ -278,8 +290,7 @@ const lockedRings = lockable.rings.length
 sessionListener({ ...session, id: 'session-aaaa1111' }, { type: 'turn/end', data: { turn: 't-locked', reason: { kind: 'completed' } } })
 await sleep(250)
 const lockedTrail = (await call('/api/notify-router/state')).trail
-// The phone was active earlier in this run, so the trail may say phone-newer
-// rather than locked; what matters is that the empty seat sent it to the phone.
+    // The empty seat sends it straight to the phone under its own reason.
 check('an event while locked goes to the phone', lockedTrail.some((entry) => entry.type === 'push-start' && entry.kind === 'done' && entry.session === 'aaaa1111'), true)
 check('the locked page does not ring', lockable.rings.length, lockedRings)
 
