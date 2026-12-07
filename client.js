@@ -95,6 +95,7 @@ window.__ModuleLoader__.load({
       let reconnectTimer = null
       let reconnectDelay = 1000
       let connecting = false
+      const pendingTimers = new Set()
       const statusListeners = new Set()
       let status = '未连接'
       const setStatus = (next) => {
@@ -335,15 +336,18 @@ window.__ModuleLoader__.load({
         const url = new URL(window.location.href)
         const sessionId = url.searchParams.get('dshSession')
         if (sessionId === null || sessionId === '') {
-          // iOS hands a cold-opened home-screen app the start_url, whatever
-          // the worker asked for. The tapped session is waiting at the Host.
-          fetch(PENDING)
-            .then((response) => (response.ok ? response.json() : null))
-            .then((intent) => {
-              const id = intent?.sessionId
-              if (typeof id === 'string' && id !== '') consumeSession(id, false)
-            })
-            .catch(() => {})
+          if (isMobileDevice) {
+            // iOS hands a cold-opened home-screen app the start_url, whatever
+            // the worker asked for. The tapped session is waiting at the Host.
+            // A desktop refresh must not claim a phone's pending intent.
+            fetch(PENDING)
+              .then((response) => (response.ok ? response.json() : null))
+              .then((intent) => {
+                const id = intent?.sessionId
+                if (typeof id === 'string' && id !== '') consumeSession(id, false)
+              })
+              .catch(() => {})
+          }
           return
         }
         consumeSession(sessionId, true)
@@ -373,7 +377,7 @@ window.__ModuleLoader__.load({
           })
           .catch(() => {})
       }
-      const consumeSession = (sessionId, fromUrl) => {
+      function consumeSession(sessionId, fromUrl) {
         if (fromUrl) {
           // The worker also stashed the target in case the URL never arrived;
           // it arrived, so the stash must not fire on some future boot.
@@ -393,7 +397,8 @@ window.__ModuleLoader__.load({
         // settle; whoever writes last wins. Re-check a moment later and take
         // the view back if the restore landed on top of us.
         const verifyLater = () => {
-          setTimeout(() => {
+          const timer = setTimeout(() => {
+            pendingTimers.delete(timer)
             let inFront = false
             try {
               inFront = (ctx.sessions.retainInfo(sessionId)?.getSnapshot?.()?.retainedBy?.mainView ?? 0) > 0
@@ -409,6 +414,7 @@ window.__ModuleLoader__.load({
               console.error('[notify-router] deep link lost to restore', error)
             }
           }, 1500)
+          pendingTimers.add(timer)
         }
         const open = () => {
           try {
@@ -449,6 +455,8 @@ window.__ModuleLoader__.load({
 
       ctx.effect(() => () => {
         if (reconnectTimer !== null) clearTimeout(reconnectTimer)
+        for (const timer of pendingTimers) clearTimeout(timer)
+        pendingTimers.clear()
         try {
           socket?.close()
         } catch {}
@@ -516,7 +524,7 @@ window.__ModuleLoader__.load({
         return await response.json()
       }
 
-      if (typeof navigator !== 'undefined' && navigator.serviceWorker !== undefined) {
+      if (isMobileDevice && typeof navigator !== 'undefined' && navigator.serviceWorker !== undefined) {
         try {
           if (typeof navigator.serviceWorker.getRegistrations === 'function') {
             navigator.serviceWorker.getRegistrations()
@@ -622,7 +630,6 @@ window.__ModuleLoader__.load({
         }, [refresh])
         const [push, setPush] = React.useState('未启用')
         const [prepared, setPrepared] = React.useState(null)
-        const [draftWindow, setDraftWindow] = React.useState(null)
         const [mutedIds, setMutedIds] = React.useState([])
         const setMute = async (id, next) => {
           try {
@@ -659,32 +666,23 @@ window.__ModuleLoader__.load({
               if (alive && Array.isArray(result.muted)) setMutedIds(result.muted)
             })
             .catch(() => {})
-          preparePush()
-            .then((value) => {
-              if (!alive) return
-              setPrepared(value)
-              setPush(value.hasSubscription ? '已订阅' : '未启用')
-            })
-            .catch((error) => {
-              if (alive) setPush(`准备失败：${String(error)}`)
-            })
+          if (isMobileDevice) {
+            preparePush()
+              .then((value) => {
+                if (!alive) return
+                setPrepared(value)
+                setPush(value.hasSubscription ? '已订阅' : '未启用')
+              })
+              .catch((error) => {
+                if (alive) setPush(`准备失败：${String(error)}`)
+              })
+          } else {
+            setPush('这台是桌面端，通知直接在页面里响')
+          }
           return () => {
             alive = false
           }
         }, [])
-        const saveWindow = async () => {
-          const minutes = Number(draftWindow)
-          if (!Number.isFinite(minutes) || minutes < 1) return
-          try {
-            await fetch('/api/notify-router/config', {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ activeWindowMinutes: minutes })
-            })
-            setDraftWindow(null)
-            await refresh()
-          } catch {}
-        }
         const enablePushNow = async () => {
           // A desktop page already rings in place; registering a push target
           // there would only create a fallback that fires twice.
@@ -738,7 +736,6 @@ window.__ModuleLoader__.load({
           row('本机设备', deviceId),
           row('通道', channel),
           row('当前选举', verdictText),
-          row('活动窗口', state?.activeWindowMinutes === undefined ? '—' : `${String(state.activeWindowMinutes)} 分钟`),
           row('未读角标', state?.unread === undefined ? '—' : String(state.unread)),
           devices.length === 0 ? null : React.createElement('div', { style: { display: 'grid', gap: '4px' } },
             React.createElement('div', { style: { opacity: 0.7 } }, '已连接的页面：'),
@@ -760,17 +757,6 @@ window.__ModuleLoader__.load({
             ...mutedIds.map((id) => React.createElement('div', { key: id, style: { display: 'flex', gap: '8px', alignItems: 'center' } },
               React.createElement('code', null, id.slice(0, 8)),
             React.createElement('button', { type: 'button', onClick: () => void unmute(id) }, '取消静音')))),
-          React.createElement('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
-            React.createElement('span', { style: { opacity: 0.7 } }, '活动窗口（分钟）'),
-            React.createElement('input', {
-              type: 'number',
-              min: 1,
-              max: 240,
-              value: draftWindow ?? (state?.activeWindowMinutes === undefined ? '' : String(state.activeWindowMinutes)),
-              onChange: (event) => setDraftWindow(event.currentTarget.value),
-              style: { width: '80px' }
-            }),
-            React.createElement('button', { type: 'button', disabled: draftWindow === null, onClick: () => void saveWindow() }, '保存')),
           React.createElement('div', { style: { display: 'flex', gap: '8px' } },
             React.createElement('button', { type: 'button', onClick: () => void window.__notifyRouter?.test() }, '测试通知'),
             React.createElement('button', { type: 'button', onClick: () => void refresh() }, '刷新状态')))

@@ -35,8 +35,12 @@ self.addEventListener('push', (event) => {
     // The push event is the one moment the worker is guaranteed to run; a
     // later notificationclick is not — iOS sometimes wakes the page straight
     // to the foreground and skips the handler entirely. Stash the target now,
-    // so the mailbox is filled whether or not the tap ever reaches us.
-    if (sessionId !== '') {
+    // so the mailbox is filled whether or not the tap ever reaches us. The
+    // stash and the badge/notification run in parallel: a flaky network must
+    // not delay the visible notification, so each branch catches its own
+    // failures.
+    const stashPromise = (async () => {
+      if (sessionId === '') return
       try {
         await fetch('/api/notify-router/pending', {
           method: 'POST',
@@ -45,24 +49,27 @@ self.addEventListener('push', (event) => {
           body: JSON.stringify({ sessionId })
         })
       } catch {}
-    }
-    // The app icon badge is the unread count the Host sent with this push.
-    // The Badging API lives on `navigator`, which workers expose as
-    // `self.navigator`; `registration` has no such method. A failure here is
-    // logged rather than swallowed: the badge silently missing is exactly
-    // the symptom a wrong call would produce.
-    if (Number.isFinite(unread) && unread > 0) {
-      try {
-        await self.navigator.setAppBadge(unread)
-      } catch (error) {
-        console.error('[notify-router] setAppBadge failed', error)
+    })()
+    const badgeAndShowPromise = (async () => {
+      // The app icon badge is the unread count the Host sent with this push.
+      // The Badging API lives on `navigator`, which workers expose as
+      // `self.navigator`; `registration` has no such method. A failure here is
+      // logged rather than swallowed: the badge silently missing is exactly
+      // the symptom a wrong call would produce.
+      if (Number.isFinite(unread) && unread > 0) {
+        try {
+          await self.navigator.setAppBadge(unread)
+        } catch (error) {
+          console.error('[notify-router] setAppBadge failed', error)
+        }
       }
-    }
-    await self.registration.showNotification(title, {
-      body,
-      tag: sessionId === '' ? 'notify-router' : `notify-router:${sessionId}`,
-      data: { sessionId }
-    })
+      await self.registration.showNotification(title, {
+        body,
+        tag: sessionId === '' ? 'notify-router' : `notify-router:${sessionId}`,
+        data: { sessionId }
+      })
+    })()
+    await Promise.all([stashPromise, badgeAndShowPromise])
   })())
 })
 
@@ -96,13 +103,17 @@ self.addEventListener('notificationclick', (event) => {
     // postMessage would never reach it. Focus the existing window and navigate it
     // to the deep link instead; that works for any same-origin window.
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
-    const existing = windows.find((client) => {
+    const sameOrigin = (client) => {
       try {
         return new URL(client.url).origin === self.location.origin
       } catch {
         return false
       }
-    })
+    }
+    // Prefer a window the user can already see: focusing it beats focusing a
+    // background client that may then be hidden behind others anyway.
+    const existing = windows.find((client) => sameOrigin(client) && client.visibilityState === 'visible')
+      ?? windows.find(sameOrigin)
     if (existing !== undefined) {
       try {
         await existing.focus()
@@ -121,5 +132,27 @@ self.addEventListener('notificationclick', (event) => {
     try {
       await self.clients.openWindow(target)
     } catch {}
+  })())
+})
+
+// Push subscriptions rotate (push service expiry, permission toggles, iOS
+// housekeeping). The Host prunes a dead subscription when it 404s, but
+// nothing re-subscribes on its own — this handler is that path.
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil((async () => {
+    try {
+      let sub = await self.registration.pushManager.getSubscription()
+      if (sub === null) {
+        sub = await self.registration.pushManager.subscribe(event.oldSubscription?.options ?? {})
+      }
+      await fetch('/api/notify-router/subscribe', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...sub.toJSON(), mobile: true })
+      })
+    } catch (error) {
+      console.error('[notify-router] subscription renewal failed', error)
+    }
   })())
 })

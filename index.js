@@ -29,8 +29,7 @@ const ROUTES = {
   pending: '/api/notify-router/pending',
   pushKey: '/api/notify-router/push-key',
   subscribe: '/api/notify-router/subscribe',
-  worker: '/api/notify-router/sw.js',
-  config: '/api/notify-router/config'
+  worker: '/api/notify-router/sw.js'
 }
 
 /** Ping cadence and how many unanswered pings end a socket. */
@@ -56,12 +55,6 @@ function json(body, status = 200) {
   })
 }
 
-function clampMinutes(value, fallback) {
-  const minutes = Number(value)
-  if (!Number.isFinite(minutes)) return fallback
-  return Math.min(240, Math.max(1, Math.round(minutes)))
-}
-
 function shortId(value) {
   if (typeof value !== 'string') return null
   // Every session id carries the same `session-` prefix; keeping it would make
@@ -79,13 +72,14 @@ const isSubagent = (session) => session?.header?.origin === 'subagent'
 
 export function apply(ctx, config) {
   const options = {
-    activeWindowMinutes: clampMinutes(config?.activeWindowMinutes, 5),
     /**
      * A blocking request still unanswered after this long is announced a second
      * time, pushed even if a page looks like it is in front: a card that failed
-     * to render must not leave the turn silently stuck.
+     * to render must not leave the turn silently stuck. Floored at 5 seconds:
+     * a zero or negative value would have every approval treated as overdue
+     * the moment it was asked, and forced through at once.
      */
-    remindAfterMs: Number.isFinite(Number(config?.remindAfterMs)) ? Number(config.remindAfterMs) : 45000
+    remindAfterMs: Math.max(5000, Number.isFinite(Number(config?.remindAfterMs)) ? Number(config.remindAfterMs) : 45000)
   }
   /** Small ring of decisions, newest last, exposed through /state for the settings page. */
   const trail = []
@@ -161,10 +155,12 @@ export function apply(ctx, config) {
       note('store-error', { message: String(error) })
     }
   }
-  saveStore()
-
-  /** The active window: a saved override wins over the patch-layer default. */
-  let activeWindowMinutes = clampMinutes(store.activeWindowMinutes ?? options.activeWindowMinutes, 5)
+  // A saved activity window from an earlier revision has no reader any more;
+  // drop it so the state file does not carry a setting nothing honours.
+  if ('activeWindowMinutes' in store) {
+    delete store.activeWindowMinutes
+    saveStore()
+  }
 
   /**
    * Push one payload to every registered phone, dropping dead subscriptions.
@@ -200,35 +196,39 @@ export function apply(ctx, config) {
     return statuses
   }
 
-  /** The page that should ring: most recent focus among the ones still reachable. */
+  /**
+   * The page that should ring. Presence is two facts: the socket is up, and
+   * the screen is not locked. A lock takes focus and visibility together, and
+   * on a machine that locks itself whenever the person leaves, that is the
+   * whole of "nobody is here" — no grace window. Switching to another window
+   * only takes focus; the page stays visible, so the person is still at the
+   * desk and the page stays in the election. Among the pages left, the most
+   * recently focused one rings.
+   */
   function elect() {
     const at = now()
-    const windowMs = activeWindowMinutes * 60000
     let bestId = null
     let best = null
     for (const [id, page] of pages) {
       // A phone cannot show page notifications, so it never holds the desk
       // seat; it is only the push target.
       if (page.mobile) continue
-      // Presence is three facts: the socket is up, the page was focused
-      // within the window, and it is the most recent such page. Holding
-      // focus does not exempt a page from the window — a window left
-      // focused on an unattended machine is exactly the case it must not
-      // win. (An earlier revision exempted focused pages; it was reverted
-      // on 2026-12-06 by the owner's decision.)
-      if (at - page.lastFocusAt > windowMs) continue
+      // Locked: verified on Edge, Win+L sends focus:false and the page goes
+      // hidden at once. lastVisibleAt guards a page that never reported
+      // visibility (an old client) from being dropped on a false reading.
+      if (!page.focused && !page.visible && page.lastVisibleAt !== 0) continue
       if (best === null || page.lastFocusSeq > best.lastFocusSeq) {
         bestId = id
         best = page
       }
     }
     if (best === null) {
-      return { device: null, reason: pages.size === 0 ? 'no-device' : 'idle' }
+      return { device: null, reason: pages.size === 0 ? 'no-device' : 'locked' }
     }
     return {
       device: bestId,
       deviceId: best.deviceId,
-      reason: best.focused ? 'focused' : 'recent',
+      reason: best.focused ? 'focused' : 'unfocused',
       focused: best.focused,
       idleMs: at - best.lastFocusAt
     }
@@ -236,11 +236,11 @@ export function apply(ctx, config) {
 
   /** True while a phone page is itself in the foreground, so a push would be noise. */
   function phoneInFront() {
-    const at = now()
-    const windowMs = activeWindowMinutes * 60000
     for (const page of pages.values()) {
       if (!page.mobile) continue
-      if (page.visible && at - page.lastVisibleAt <= windowMs) return true
+      // A phone page in the background is suspended and its socket drops, so
+      // a connected page that reports visible is in the foreground right now.
+      if (page.visible) return true
     }
     return false
   }
@@ -529,6 +529,13 @@ export function apply(ctx, config) {
           if (body === null || typeof body.deviceId !== 'string') {
             return json({ ok: false, error: 'invalid decision' }, 400)
           }
+          if (body.reason === 'deeplink-waiting' && typeof body.sessionId === 'string') {
+            // iOS can open two page instances for one tap; without this the
+            // trail shows the same wait twice per deep link.
+            if (dedupe(`notify:${body.sessionId}:waiting`, 10000)) {
+              return json({ ok: true })
+            }
+          }
           note('notify', {
             device: shortId(body.deviceId),
             kind: typeof body.kind === 'string' ? body.kind : null,
@@ -538,13 +545,6 @@ export function apply(ctx, config) {
             audio: typeof body.audio === 'string' ? body.audio : null,
             permission: typeof body.permission === 'string' ? body.permission : null
           })
-          if (body.reason === 'deeplink-waiting' && typeof body.sessionId === 'string') {
-            // iOS can open two page instances for one tap; without this the
-            // trail shows the same wait twice per deep link.
-            if (dedupe(`notify:${body.sessionId}:waiting`, 10000)) {
-              return json({ ok: true })
-            }
-          }
           // A page that reports "looking" is a page showing that session in a
           // visible, focused main view: the person has just read it. The badge
           // counts pushes nobody has looked at, so this is the moment to spend
@@ -567,25 +567,6 @@ export function apply(ctx, config) {
         methods: ['GET'],
         requestBody: 'buffered',
         fetch: () => json({ ok: true, key: store.vapid.publicKey })
-      }),
-      ctx.connection.fetch.register({
-        path: ROUTES.config,
-        methods: ['GET', 'POST'],
-        requestBody: 'buffered',
-        fetch: async (request) => {
-          if (request.method === 'GET') {
-            return json({ ok: true, activeWindowMinutes })
-          }
-          const body = await request.json().catch(() => null)
-          if (body === null || typeof body.activeWindowMinutes !== 'number') {
-            return json({ ok: false, error: 'invalid config' }, 400)
-          }
-          activeWindowMinutes = clampMinutes(body.activeWindowMinutes, activeWindowMinutes)
-          store.activeWindowMinutes = activeWindowMinutes
-          saveStore()
-          note('config', { activeWindowMinutes })
-          return json({ ok: true, activeWindowMinutes })
-        }
       }),
       ctx.connection.fetch.register({
         path: ROUTES.read,
@@ -651,11 +632,15 @@ export function apply(ctx, config) {
         requestBody: 'buffered',
         fetch: (request) => {
           const url = new URL(request.url)
-          const sessionId = url.searchParams.get('session') ?? ''
+          const sessionId = url.searchParams.get('session')
           // iOS home-screen apps normalize an opened URL against the
           // manifest start_url and drop its query string, so the worker
           // opens this route instead and the redirect carries the id.
-          const target = sessionId === '' ? '/' : `/?dshSession=${encodeURIComponent(sessionId)}`
+          if (sessionId !== null
+            && (sessionId === '' || sessionId.length > 128 || /\s/.test(sessionId))) {
+            return json({ ok: false, error: 'invalid session' }, 400)
+          }
+          const target = sessionId === null ? '/' : `/?dshSession=${encodeURIComponent(sessionId)}`
           return new Response(null, { status: 302, headers: { location: target } })
         }
       }),
@@ -679,6 +664,12 @@ export function apply(ctx, config) {
               return json({ ok: true, cleared: true })
             }
             if (typeof body.sessionId !== 'string' || body.sessionId === '') {
+              return json({ ok: false, error: 'invalid pending' }, 400)
+            }
+            // The id travels through a URL the worker built and a store the
+            // page reads back, so a malformed value must be refused here
+            // rather than surface later as a broken redirect.
+            if (body.sessionId.length > 128 || /\s/.test(body.sessionId)) {
               return json({ ok: false, error: 'invalid pending' }, 400)
             }
             store.pendingSession = body.sessionId
@@ -740,7 +731,6 @@ export function apply(ctx, config) {
           const at = now()
           return json({
             ok: true,
-            activeWindowMinutes,
             election: elect(),
             unread: store.unread,
             unreadSessions: store.unreadSessions,

@@ -55,7 +55,7 @@ const ctx = {
   }
 }
 
-apply(ctx, { activeWindowMinutes: 1, remindAfterMs: 250 })
+apply(ctx, { remindAfterMs: 250 })
 
 const server = createServer()
 server.on('upgrade', (request, socket, head) => {
@@ -261,32 +261,48 @@ sessionListener({ ...session, id: 'session-eeee5555' }, { type: 'approval/decide
 await awakePhone.close()
 await settle()
 
-// Holding focus does not keep a page at the desk forever. The window applies
-// to focused pages too: a window left focused on an unattended machine must
-// hand over to the phone once its last focus is older than the window.
-const lingering = await openPage('device-lingering')
-await lingering.focus(true)
+// Presence is two facts: focus and visibility. A lock (both gone at once)
+// removes a page from the election immediately — on a machine that locks
+// itself whenever the person leaves, that is the whole of "nobody is here".
+// Merely switching to another window keeps the page in: the person is still
+// at the desk.
+const lockable = await openPage('device-lock')
+await lockable.focus(true, true)
 await settle()
 check('a just-focused page holds the seat', (await call('/api/notify-router/state')).election.reason, 'focused')
-const realNow = Date.now
-Date.now = () => realNow() + 2 * 60 * 1000 // window is one minute in this harness
-const aged = await call('/api/notify-router/state')
-check('a focused page older than the window loses the seat', aged.election.reason, 'idle')
-check('the aged page is still connected', aged.devices.length, 1)
-const lingeringRings = lingering.rings.length
-sessionListener({ ...session, id: 'session-aaaa1111' }, { type: 'turn/end', data: { turn: 't-aged', reason: { kind: 'completed' } } })
-await sleep(250)
-const agedTrail = (await call('/api/notify-router/state')).trail
-// The phone was active earlier in this run, so the trail may say phone-newer
-// rather than idle; what matters is that the empty seat sent it to the phone.
-check('an event while the seat is empty goes to the phone', agedTrail.some((entry) => entry.type === 'push-start' && entry.kind === 'done' && entry.session === 'aaaa1111'), true)
-check('the aged page does not ring', lingering.rings.length, lingeringRings)
-Date.now = realNow
-await lingering.focus(false)
-await lingering.focus(true)
+await lockable.focus(false, false)
 await settle()
-check('a fresh focus takes the seat back', (await call('/api/notify-router/state')).election.reason, 'focused')
-await lingering.close()
+check('a locked page is out at once', (await call('/api/notify-router/state')).election.reason, 'locked')
+check('the locked page is still connected', (await call('/api/notify-router/state')).devices.length, 1)
+const lockedRings = lockable.rings.length
+sessionListener({ ...session, id: 'session-aaaa1111' }, { type: 'turn/end', data: { turn: 't-locked', reason: { kind: 'completed' } } })
+await sleep(250)
+const lockedTrail = (await call('/api/notify-router/state')).trail
+// The phone was active earlier in this run, so the trail may say phone-newer
+// rather than locked; what matters is that the empty seat sent it to the phone.
+check('an event while locked goes to the phone', lockedTrail.some((entry) => entry.type === 'push-start' && entry.kind === 'done' && entry.session === 'aaaa1111'), true)
+check('the locked page does not ring', lockable.rings.length, lockedRings)
+
+// Losing focus alone is not leaving: a page still on screen stays in the
+// election and keeps ringing, because the person is at the desk.
+await lockable.focus(false, true)
+await settle()
+const unfocused = (await call('/api/notify-router/state')).election
+check('a visible page survives losing focus', unfocused.reason, 'unfocused')
+check('a blurred page still holds the seat', unfocused.device !== null, true)
+const blurredRings = lockable.rings.length
+sessionListener({ ...session, id: 'session-aaaa1111' }, { type: 'turn/end', data: { turn: 't-blur', reason: { kind: 'completed' } } })
+await settle()
+check('an event still rings the blurred page', lockable.rings.length, blurredRings + 1)
+
+// Two desktop pages both visible: the one focused most recently wins.
+const second = await openPage('device-second')
+await lockable.focus(false, true)
+await second.focus(true)
+await settle()
+check('two visible desktops elect the later-focused one', (await call('/api/notify-router/state')).election.deviceId, 'device-second')
+await lockable.close()
+await second.close()
 await settle()
 
 // A page that stops answering pings is dropped without any close frame, which
@@ -352,6 +368,12 @@ await post('/api/notify-router/pending', { sessionId: 'session-tap999' })
 await post('/api/notify-router/pending', { clear: true })
 const cleared = await pendingRoute.fetch(new Request('http://localhost/api/notify-router/pending', { method: 'GET' }))
 check('a URL arrival clears the stash', (await cleared.json()).sessionId, null)
+const emptyPending = await post('/api/notify-router/pending', { sessionId: '' })
+check('a pending stash without a session is refused', emptyPending.status, 400)
+const longPending = await post('/api/notify-router/pending', { sessionId: 'x'.repeat(129) })
+check('an over-long pending session is refused', longPending.status, 400)
+const spaceOpen = await openRoute.fetch(new Request('http://localhost/api/notify-router/open?session=zz%20z9', { method: 'GET' }))
+check('an open with whitespace in the session is refused', spaceOpen.status, 400)
 
 // The icon badge counts unread sessions, not pushes: a second push about the
 // same session is still one, a different session makes two. A page that comes
@@ -409,7 +431,9 @@ await settle()
 sessionListener({ ...session, id: 'session-ffff6666' }, { type: 'approval/asked', data: { id: 'r1', toolName: 'bash' } })
 await settle()
 const firstRing = reminderPage.rings.length
-await sleep(600)
+// remindAfterMs is floored at 5 seconds on the Host, so the second
+// announcement cannot come before that even though the harness asked for 250.
+await sleep(6000)
 check('unanswered approval is announced again', reminderPage.rings.length > firstRing, true)
 check('the second reminder says it is still waiting', (reminderPage.rings.at(-1)?.title ?? '').startsWith('仍在等待审批'), true)
 sessionListener({ ...session, id: 'session-ffff6666' }, { type: 'approval/decided', data: { id: 'r1', outcome: 'allowed-once' } })

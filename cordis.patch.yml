@@ -4,5 +4,4 @@
     - id: notify-router
       name: '@local/dsh-notify-router'
       config:
-        activeWindowMinutes: 5
         vapidSubject: 'mailto:admin@example.com'

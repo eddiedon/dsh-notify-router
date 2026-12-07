@@ -27,7 +27,7 @@
 | `client.js` | 浏览器半：连接与重连、焦点/可见性上报、收到 ring 后发声与弹通知、设置页“通知路由”面板 |
 | `push.js` | VAPID（RFC 8292）+ aes128gcm（RFC 8291），只用 `node:crypto`，无第三方依赖 |
 | `sw.js` | Service Worker：收推送 → `showNotification`；点击 → 聚焦或打开 `/?dshSession=<id>` |
-| `cordis.patch.yml` | 往 profile 里插一行插件，配置 `activeWindowMinutes`（默认 5）/ `vapidSubject`；`remindAfterMs`（审批二次催办，默认 45 秒）是代码默认值，需要时也在这里覆盖 |
+| `cordis.patch.yml` | 往 profile 里插一行插件，配置 `vapidSubject`；`remindAfterMs`（审批二次催办，默认 45 秒，下限 5 秒）是代码默认值，需要时也在这里覆盖 |
 | `test-host.mjs` | 真实 HTTP + 真实 `ws` 客户端跑宿主全链路 |
 | `test-client.mjs` | 假 WebSocket / 假 DOM 跑浏览器半 |
 | `test-push.mjs` | 加密与 VAPID 自检 |
@@ -53,28 +53,34 @@
 
 | 路由 | 方法 | 用途 |
 |---|---|---|
-| `state` | GET | 设置页读设备表、当前归属、未读角标数、最近 20 条判定 |
+| `state` | GET | 设置页读设备表、当前归属、未读角标数、静音列表、未读会话集合、最近 20 条判定 |
 | `decision` | POST | 页面回报“是否真的响了”以及音频/权限状态 |
 | `read` | POST | 手机页面回到前台时回报已读 `{deviceId, unread:0}`，宿主把未读数清零。带数字时**只降不升**，旧页面不会把新计数拨回去 |
 | `push-key` | GET | 取 VAPID 公钥 |
 | `subscribe` | POST | 保存推送订阅；**`mobile` 不是 true 直接 400** |
-| `config` | GET/POST | 读改活动窗口 |
+| `open` | GET | `?session=<id>` 发 302 到 `/?dshSession=<id>`（iOS 会把带参 URL 规范化掉，真重定向不会）。session 非空、≤128 字符、不含空白，否则 400；不带参数落首页 |
+| `pending` | GET/POST | 待取信箱：POST `{sessionId}` 存、`{clear:true}` 清；GET 原子消费（超 2 分钟丢弃）。sessionId 同样校验非空、≤128、无空白，否则 400 |
 | `mute` | GET/POST | 读改静音列表（宿主持有，跨设备一致）。POST 带 `{sessionId, muted}` |
 | `sw.js` | GET | 下发 Service Worker |
 
 ## 五、状态落在哪
 
-- `~/.dsh/profiles/<profile>/notify-router.json`：VAPID 密钥、推送订阅数组（每条含 `endpoint`/`keys`/`mobile`/`createdAt`）、`activeWindowMinutes`、`muted`（静音会话 id 数组，跨设备）、`unreadSessions`（有推送未看的会话 id 数组，角标数 = 它的长度）
+- `~/.dsh/profiles/<profile>/notify-router.json`：VAPID 密钥、推送订阅数组（每条含 `endpoint`/`keys`/`mobile`/`createdAt`）、`muted`（静音会话 id 数组，跨设备）、`unreadSessions`（有推送未看的会话 id 数组，角标数 = 它的长度）、`pendingSession`/`pendingSessionAt`（待取信箱）
 - `~/.dsh/profiles/<profile>/notify-router.log`：**插件自己写的判定流水**，每次 apply 清空重写。排查只看这个文件，不要指望宿主 stdout——我们被它坑过：某次 stdout 突然不再写日志，导致完全失去观测
 
 ## 六、最终判定规则（按顺序）
 
-1. 若手机页面处于前台（`visible`）→ 什么都不发。卡片/回复就在眼前。
-2. 否则比较“最近活动”：手机页面的可见时刻 vs 被选中桌面页面的最后聚焦时刻。手机更新 → 推手机。
-3. 否则若存在被选中的桌面页面 → 沿它的连接发 `ring`。
-4. 否则 → 推手机。
+1. 选举：每个桌面页面要在场须满足**两要素**——连接还在（心跳保活），且**没有锁屏**（`focused` 和 `visible` 不同时为 false；`lastVisibleAt !== 0` 兜底从未上报过可见性的旧客户端）。锁屏的页面立即出局，没有宽限窗口。剩下的页面里 `lastFocusSeq` 最大（最近聚焦）的那台被选中。手机页面永不参加选举。选举 `reason`：`focused` / `unfocused`（选中页未持焦点但可见）/ `locked`（所有桌面页面都锁屏）/ `no-device`（没有桌面页面连接）。
 
-"被选中的桌面页面"= 最近的焦点序列里，最后一次聚焦距现在不超过 `activeWindowMinutes`（默认 5 分钟）的那台；**一直聚焦不豁免**，窗口挂在那没人碰，过了窗口就出局。手机页面永远不参加这个选举。这条是 2026-12-06 用户拍板的：在场 = 长连接 AND 窗口内聚焦过 AND 是最近聚焦的那台；不满足就推手机。它撤回了早先"聚焦页面免衰减"的写法，已知代价是"盯着看 5 分钟不切窗口"也会推手机，误判多就调大窗口，不改模型。
+2. 若手机页面处于前台（`visible`）→ 什么都不发。卡片/回复就在眼前。
+
+3. 否则比较“最近活动”：手机页面的可见时刻 vs 被选中桌面页面的最后聚焦时刻。手机更新 → 推手机。
+
+4. 否则若存在被选中的桌面页面 → 沿它的连接发 `ring`。
+
+5. 否则 → 推手机。
+
+这条是 2026-12-07 用户拍板的两要素收敛（见改动记录首节）：在场 = 连接 AND 未锁屏；切窗口不算离开，锁屏才是完整的离开信号。它撤回了 2026-12-06 的 `activeWindowMinutes` 活动窗口模型——"盯 5 分钟不切窗口也被推手机"的误判随窗口一起删除。`phoneInFront()` 同时简化为只看 `page.visible`（手机页面在后台即挂起、socket 已断，连接着的可见页面就在前台）。
 
 **阻塞事件的例外**：`kind` 为 `approval`/`question` 时，页面即使正看着该会话也照样响（非阻塞的 `done`/`error` 才遵守“正在看就静默”）。理由：审批会卡住整个回合。**审批 45 秒仍未决会在页面上再叫一次**（`remindAfterMs`，测试里可调小）；这一次强制推送，绕过第 1 条。前提是审批有对应的 `approval/decided` 或超时清除。
 
@@ -128,7 +134,7 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 
 ## 十、测试覆盖
 
-`test-host.mjs` 用真实 http 服务器 + 真实 `ws` 客户端，覆盖：两页面连上、焦点者被选中、ring 只到选中者、关页立刻出表、出错标签、中止静默、子代理静默（会话按真实结构伪造：`header.origin`）、side 会话照常响、`max-tokens` 标成「回复截断」、日志去掉 `session-` 前缀能区分会话、重复投递去重、手机不占席位、问题上报、页面替子代理上报被宿主复核拦下、审批（含重复与子代理）、手机在前台时静默、可见但瞬时失焦不算离开、刚离开的手机收到推送、订阅拦截、以及**冻结页面被心跳剔除**（用暂停读取模拟，约 12 秒）。
+`test-host.mjs` 用真实 http 服务器 + 真实 `ws` 客户端，覆盖：两页面连上、焦点者被选中、ring 只到选中者、关页立刻出表、出错标签、中止静默、子代理静默（会话按真实结构伪造：`header.origin`）、side 会话照常响、`max-tokens` 标成「回复截断」、日志去掉 `session-` 前缀能区分会话、重复投递去重、手机不占席位、问题上报、页面替子代理上报被宿主复核拦下、审批（含重复与子代理）、手机在前台时静默、可见但瞬时失焦不算离开、刚离开的手机收到推送、订阅拦截、两要素（锁屏页面立即出局且事件推手机、失焦仍可见的页面继续拿席位照常响、两台可见桌面后聚焦者当选）、sessionId 校验（`/pending` 空值与超 128 字符 400、`/open` 带空格 400）、以及**冻结页面被心跳剔除**（用暂停读取模拟，约 12 秒）。
 
 `test-client.mjs` 覆盖：连接与 deviceId、连上即上报焦点、看着会话时静默、审批即使看着也响、失焦时通知+音频、通知标题由页面拼会话名（列表里没有的会话只显示标签）、音频被拦如实上报 `suspended`、页面不上报子代理的待处理交互但照常上报 side 会话、断线重连。
 
@@ -151,6 +157,15 @@ node test-host.mjs; node test-client.mjs; node test-push.mjs
 3. `package.json` 仍是 `private: true`，尚未发布 npm。
 
 ## 十三、改动记录
+
+### 2026-12-07 两要素收敛
+
+用户拍板：在场判定从"活动窗口"改为**两要素**——连接在场 AND 未锁屏。理由：所有设备都会自动锁屏（含 RDP 断开即锁），**锁屏就是完整的离开信号**，不需要再用时间窗口去猜；反之，切到别的窗口时人还在桌前，页面不该出局。
+
+- `index.js`：`activeWindowMinutes` 整个删除（概念、`/config` 路由、`/state` 字段、store 里的遗留值一并清掉）；`elect()` 改为锁屏（`!focused && !visible && lastVisibleAt !== 0`）立即出局，其余按 `lastFocusSeq` 选举，`reason` 返回 `focused` / `unfocused` / `locked` / `no-device`（不再是 `recent` / `idle`）；`phoneInFront()` 简化为只看 `page.visible`；`remindAfterMs` clamp 下限 5 秒；focus 日志同时记 `focused` 与 `visible` 两个边沿。
+- `test-host.mjs`：删掉拨钟测"聚焦超窗口出局"的一组，换成锁屏出局、切窗口算在场、两桌面后聚焦者当选三组；新增 `/pending` 与 `/open` 的 sessionId 校验用例。
+- `client.js` / `sw.js`：对应两要素上报（本工人未动，lead 改）。
+- 已知代价：机器不锁屏只切窗口的"人已走"场景不再推手机——但用户确认所有在役设备都会自动锁屏，此场景实际不存在。
 
 ### 2026-12-06 深链四次修复：宿主待取信箱 + 二次纠正（iOS openWindow 丢 URL 为 WebKit 已确认限制）
 

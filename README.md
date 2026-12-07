@@ -20,7 +20,7 @@ Then open Settings -> 通知路由 / Notification router.
 
 - `index.js` — Host half: the socket, the heartbeat, the election, the JSON routes, Web Push delivery.
 - `push.js` — VAPID (RFC 8292) signing and aes128gcm (RFC 8291) encryption on node:crypto.
-- `sw.js` — Service Worker: shows pushes, puts the unread count on the app icon badge (iOS 17+ Home Screen web app), and opens `/?dshSession=<id>` on tap.
+- `sw.js` — Service Worker: stashes the tapped session with the Host, shows pushes, badges the icon, and focuses/navigates a same-origin window on tap.
 - `client.js` — browser half: the socket and its reconnect loop, focus reporting, the settings section.
 - `test-host.mjs` / `test-client.mjs` / `test-push.mjs` — harnesses; each prints PASS/FAIL and exits non-zero on failure.
 - `docs/DEVLOG.md` — development log and handover notes (Chinese). Read this before changing anything: it records the final rules, the rejected designs, and how to reload without restarting.
@@ -28,7 +28,7 @@ Then open Settings -> 通知路由 / Notification router.
 ## How a reminder is decided
 
 1. The Host sees `turn/end` on a non-subagent session (`session.header.origin === 'subagent'` is the only test; a `parentSession` alone also covers side conversations, which still ring), reads the reason (`error` becomes 出错, `max-tokens` becomes 回复截断, everything else 回复完成), and takes the last assistant text for the body. The page adds the session's display title to the label it receives.
-2. The Host compares activity, not just focus: a desktop page's focus event and a phone page being visible are both "the person is here". Whoever was active most recently gets the reminder. A desktop page holds the seat only while its last focus is within the activity window — holding focus does not exempt it, so a window left focused on an unattended machine hands over to the phone once the window passes.
+2. Presence is two facts: the socket is up, and the screen is not locked. A lock takes focus and visibility together and removes the page from the election at once — on a machine that locks itself whenever the person leaves, that is the whole of "nobody is here". Switching to another window only takes focus, so the page stays in the election; among the pages left, the most recently focused one rings.
 3. A phone page in the foreground is the screen being looked at, so the Host neither rings nor pushes — the card or the reply is already in front of the person.
 4. Otherwise the elected desktop page receives `{type:'ring', …}`; with no desktop page, or a phone that was active more recently than any desktop focus, the Host pushes the phone.
 
@@ -40,6 +40,6 @@ The mute list lives on the Host too (`notify-router.json`), so a session muted o
 
 ## Limitations
 
-- A browser that keeps a window focused on an unattended machine (for example over remote desktop) is indistinguishable from a person sitting there.
+- Switching to another window keeps the page in the election: the person is still at the desk. Only a lock (focus and visibility both gone) removes it at once.
 - iOS suspends the page socket in the background, so the phone never holds the desk seat; it is only the push target.
 - A phone left open on a desk counts as "active", which can mask a desktop that is actually in use.

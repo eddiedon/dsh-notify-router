@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-notify-router",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Pick the browser device you are actually using and let only that one notify.",

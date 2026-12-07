@@ -129,7 +129,7 @@ globalThis.fetch = async (url, init) => {
   return {
     ok: true,
     status: 200,
-    json: async () => ({ ok: true, activeWindowMinutes: 5, devices: [], trail: [], election: { device: null, reason: 'no-device' } })
+    json: async () => ({ ok: true, devices: [], trail: [], election: { device: null, reason: 'no-device' } })
   }
 }
 let pendingIntent = null
@@ -356,6 +356,41 @@ const beforeReconnect = FakeWebSocket.instances.length
 socket.close()
 await tick(1100)
 check('reconnects after the channel drops', FakeWebSocket.instances.length, beforeReconnect + 1)
+
+// A desktop page refresh must not claim the phone's pending mailbox: the
+// parameterless boot path asks the Host for a stashed tap only on mobile.
+pendingIntent = 'session-desktop'
+Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Windows' }, configurable: true })
+applyWithUrl('https://example.test/')
+await tick(50)
+check('desktop refresh does not claim pending', calls.some((c) => String(c.url).includes('/pending') && c.method === 'GET'), false)
+Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'iPhone' }, configurable: true })
+pendingIntent = null
+
+// The reclaim check runs on a timer; when the page effect unwinds that timer
+// must be cleared, or a dead page would fight DSH's boot restore for the view.
+const disposers = []
+const ctxTrack = {
+  ...ctx,
+  effect(fn) {
+    const cleanup = fn()
+    if (typeof cleanup === 'function') disposers.push(cleanup)
+    return cleanup
+  }
+}
+pageUrl = 'https://example.test/?dshSession=session-deeplink'
+openedSessions.length = 0
+calls.length = 0
+const modTimer = factory(() => ({}))
+modTimer.apply(ctxTrack)
+const socketCleanup = disposers[0]
+check('the socket effect exposes a cleanup', typeof socketCleanup, 'function')
+socketCleanup()
+await tick(1600)
+// Stale reclaim timers from earlier applies still fire in this window; the
+// assertion watches only this apply's target.
+check('verifyLater timer cleared on effect cleanup', openedSessions.filter((id) => id === 'session-deeplink').length, 1)
+check('no reclaim decision after cleanup', calls.some((c) => String(c.body ?? '').includes('deeplink-reclaimed') && String(c.body).includes('"sessionId":"session-deeplink"')), false)
 
 for (const row of results) {
   console.log(`${row.ok ? 'PASS' : 'FAIL'}  ${row.name}  (got ${JSON.stringify(row.actual)}, expected ${JSON.stringify(row.expected)})`)
