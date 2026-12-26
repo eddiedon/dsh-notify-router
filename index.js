@@ -420,7 +420,7 @@ export function apply(ctx, config) {
     } catch (error) {
       note('host-error', { message: String(error) })
     }
-  }, 'notify-router: session events')
+  })
 
   /**
    * A question request is raised by the page that sees it, then decided here:

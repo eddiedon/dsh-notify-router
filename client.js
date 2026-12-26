@@ -13,7 +13,7 @@ window.__ModuleLoader__.load({
     const inject = [
       'sessions',
       'uiSession',
-      'uiSession.sessionStatus',
+      'uiSession:sessionStatus',
       'uiWorkspace',
       'slots'
     ]
